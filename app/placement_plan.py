@@ -4,7 +4,7 @@ Planes are geometric candidates, not semantic wall/opening detection. Observed
 support bounds are conservative; missing walls are never invented from extents.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -84,34 +84,34 @@ RANK = {
     "lowboard": 1,
     "coffee_table": 2,
     "side_table": 3,
-    "ottoman": 3,
-    "armchair": 4,
-    "sideboard": 5,
-    "dresser": 5,
-    "shelf": 5,
+    "shelf": 4,
+    "armchair": 5,
+    "ottoman": 6,
+    "sideboard": 7,
+    "highboard": 7,
 }
 OTHER_RANK = 9
 
 # Positioned relative to the sofa instead of against a wall.
 SOFA_RELATIVE = {"coffee_table", "side_table", "ottoman", "armchair"}
 SEATING_GROUP = SOFA_RELATIVE | {"sofa"}
-# Stand against a wall, after the media wall: sideboard, shelves (B1-B5).
-STORAGE = {"sideboard", "dresser", "shelf"}
+# Stand against a wall, after the media wall: sideboard, highboard, shelves (B1-B5).
+STORAGE = {"sideboard", "highboard", "shelf"}
 # May be left out before a walkway is narrowed (conflict rule 4).
-OPTIONAL = {"armchair", "side_table", "sideboard", "dresser", "shelf"}
+OPTIONAL = {"armchair", "side_table", "sideboard", "highboard", "shelf"}
 
 DEFAULT_WALL_GAP_M = .05
 SOFA_MAX_WALL_GAP_M = .50  # S2
-COFFEE_GAPS_M = (.45, .40, .50)  # C1 / C2, tried in this order
+COFFEE_GAPS_M = (.50, .45, .40)  # C1 / C2, tried in this order
 SIDE_TABLE_GAP_M = .05  # T1: right at the armrest
 OTTOMAN_GAP_M = .10  # O2: beside the coffee table
 ARMCHAIR_GAPS_M = (.45, .30, .60)  # A1
 TV_DISTANCE_M = (2.0, 3.5)  # M3
-SIDE_PASSAGE_M = .60  # W2, between a free-standing piece and anything outside its group
+SIDE_PASSAGE_M = .80  # W2, between a free-standing piece and anything outside its group
 FRONT_CLEARANCE_M = {  # W1 / B4: kept free in front of these pieces
     "lowboard": .80,
     "sideboard": .80,
-    "dresser": .80,
+    "highboard": .80,
     "shelf": .60,
 }
 SIGHTLINE_HALF_WIDTH_M = .40  # A5: corridor between sofa and lowboard
@@ -122,7 +122,10 @@ DEFAULT_CHAISE_WIDTH_M = .90
 
 class PlacementConflict(ValueError):
     def __init__(self, issues):
-        super().__init__("Furniture needs a supported wall placement before generation.")
+        message = "Furniture needs a supported wall placement before generation."
+        if any(issue.get("reason") == "no_supported_placement" for issue in issues):
+            message = "Not enough room for the selected furniture. Select fewer or smaller pieces."
+        super().__init__(message)
         self.issues = issues
 
 
@@ -201,6 +204,15 @@ class _Placed:
         return self.rear + self.facing * self.depth / 2
 
 
+def _feature_zones(geometry):
+    walls = {wall.id: wall for wall in geometry.walls}
+    for feature in getattr(geometry, "room_features", ()):
+        wall = walls[feature["wall_id"]]
+        rect = _footprint(wall, feature["wall_offset_m"], feature["width_m"],
+                          feature["depth_m"], 0.)
+        yield feature, wall, rect
+
+
 class _Planner:
     def __init__(self, geometry):
         self.geometry = geometry
@@ -208,7 +220,9 @@ class _Planner:
         self.up = _unit(np.asarray(geometry.normal, dtype=float))
         self.placed = []
         self.sofa = self.media = self.coffee = None
+        self.table_offset = 1.
         self.sightline = None
+        self.features = list(_feature_zones(geometry))
 
     # -- checks ----------------------------------------------------------
 
@@ -224,6 +238,11 @@ class _Planner:
         for poly in parts:
             if any(np.min((poly - wall.origin) @ wall.inward) < -.03 for wall in self.walls):
                 return False
+        for feature, _, rect in self.features:
+            low = feature.get("bottom_m", 0.)
+            if bottom < low + feature["height_m"] and top > low:
+                if any(_overlap(part, rect, 0.) for part in parts):
+                    return False
         on_floor = bottom < .05
         for other in self.placed:
             if bottom < other.top and top > other.bottom:
@@ -271,6 +290,8 @@ class _Planner:
         if base is None:
             return None
         item.base_m, item.right_axis = base, right.copy()
+        item.footprint = rect
+        item.footprint_parts = tuple(parts) if len(parts) > 1 else ()
         item.wall_id = wall.id if wall is not None else None
         item.mount_height_m = bottom
         item.kind = kind
@@ -304,12 +325,16 @@ class _Planner:
         """
         gap = spec.get("wall_gap_m")
         gap = DEFAULT_WALL_GAP_M if gap is None else gap
-        if sofa:
+        if sofa and not spec.get("_floating"):
             gap = min(gap, SOFA_MAX_WALL_GAP_M)
         bottom = spec.get("mount_height_m") or 0.
         for wall in walls:
             half = item.width_m / 2
             lo, hi = wall.start_m + half + .05, wall.end_m - half - .05
+            if spec.get("_corner"):
+                # RANSAC wall support stops short of the measured intersection.
+                lo -= .35
+                hi += .35
             if lo > hi:
                 continue
             if spec.get("wall_offset_m") is not None:
@@ -319,7 +344,7 @@ class _Planner:
                 offsets = sorted(np.linspace(lo, hi, max(2, int((hi - lo) / .1) + 1)),
                                  key=lambda o: abs(o - target))
             for offset in offsets:
-                if not lo <= offset <= hi:
+                if not lo - 1e-6 <= offset <= hi + 1e-6:
                     continue
                 rect = _footprint(wall, offset, item.width_m, item.depth_size_m, gap)
                 extra, parts = {}, None
@@ -327,6 +352,10 @@ class _Planner:
                     extra, parts = self._sofa_shape(item, spec, wall, offset, gap)
                 rel = dict(relation(wall) if callable(relation) else (relation or {}))
                 rel.setdefault("rule", "against_wall")
+                if spec.get("_corner"):
+                    rel["return_wall"] = spec["_return_wall"]
+                if spec.get("_floating"):
+                    rel["rule"] = "floating_sofa"
                 rel["wall_gap_m"] = round(float(gap), 2)
                 placed = self._try(item, kind, rect, wall.right, wall.inward, parts=parts,
                                    bottom=bottom, wall=wall, relation=rel, **extra)
@@ -372,11 +401,13 @@ class _Planner:
             good = any(TV_DISTANCE_M[0] <= d <= TV_DISTANCE_M[1] + .5 for d in distances)
             return (0 if good else 1 if opposite else 2, -(wall.end_m - wall.start_m))
 
+        self.table_offset = spec.get("_table_offset", 1.)
+        self.chair_offset = spec.get("_chair_offset", 1.)
         walls = self._choices(spec, sorted(self.walls, key=score))
         placed = self._on_wall(item, "sofa", spec, walls, aim=self._centre_of,
                                relation={"chaise_side": spec.get("chaise_side")}, sofa=True)
         if placed:
-            self.sofa = placed
+            self.sofa = self.sofa or placed
         return placed
 
     def _sofa_point(self, u, v):
@@ -459,13 +490,17 @@ class _Planner:
                 inner = sign * (s.width / 2 - s.chaise_width)
                 u0, v = inner - sign * (gap + width / 2), s.seat_depth + gap
                 shifts = (0., -sign * .1, -sign * .2)
+                if s.item.relation.get("return_wall") and abs(s.width - s.depth) < .05:
+                    # Move toward the open end of an equal-run corner group.
+                    shifts = (-sign * self.table_offset * min(width, (s.width - s.chaise_width) / 2), *shifts)
             else:
                 u0, v = 0., s.depth + gap
                 shifts = (0., .1, -.1, .2, -.2, .3, -.3)
             for shift in shifts:
                 placed = self._from_sofa(item, "coffee_table", u0 + shift, v,
                                          relation={"rule": "in_front_of_sofa", "anchor": "sofa",
-                                                   "distance_m": gap})
+                                                   "distance_m": gap,
+                                                   "return_gap_m": gap + abs(shift)})
                 if placed:
                     self.coffee = self.coffee or placed
                     return placed
@@ -500,6 +535,15 @@ class _Planner:
         s = self.sofa
         if self.coffee is not None:
             c = self.coffee
+            if s.item.relation.get("return_wall"):
+                side = -1. if s.chaise == "right" else 1.
+                u = side * (s.width / 2 + item.depth_size_m * 1.5 + OTTOMAN_GAP_M)
+                v = OTTOMAN_GAP_M + item.width_m / 2
+                facing = -side * s.right
+                placed = self._from_sofa(item, "ottoman", u, v, facing=facing,
+                                         relation={"rule": "open_sofa_end"})
+                if placed:
+                    return placed
             for side in self._open_sides() + [-x for x in self._open_sides()]:
                 u = c.u + side * (c.width / 2 + OTTOMAN_GAP_M + item.width_m / 2)
                 placed = self._from_sofa(item, "ottoman", u, c.v,
@@ -507,6 +551,12 @@ class _Planner:
                                                    "anchor": "coffee_table"})
                 if placed:
                     return placed
+            chair = next((p for p in self.placed if p.kind == "armchair"), None)
+            if chair is not None:
+                rear = chair.rear + chair.facing * (chair.depth + .30)
+                rect = _rect(rear, chair.right, chair.facing, item.width_m, item.depth_size_m)
+                return self._try(item, "ottoman", rect, chair.right, chair.facing, free=True,
+                                 relation={"rule": "in_front_of_armchair"})
             return None
         u0, front = self._sofa_front()
         for gap in COFFEE_GAPS_M:  # O3: takes the coffee table's place
@@ -530,7 +580,11 @@ class _Planner:
         avoid = item.height_m >= SIGHTLINE_MIN_HEIGHT_M
         half_w, half_d = item.width_m / 2, item.depth_size_m / 2
         for gap in ARMCHAIR_GAPS_M:
-            candidates = []
+            far_edge = self.coffee.depth / 2 if self.coffee is not None else 0.
+            candidates = [(target_u, target_v + far_edge + gap + half_d, "facing_sofa")]
+            if s.item.relation.get("return_wall"):
+                side = self._open_sides()[0]
+                candidates.insert(0, (target_u + side * half_w * self.chair_offset, candidates[0][1], "facing_sofa"))
             for side in self._open_sides() + [-x for x in self._open_sides()]:
                 # A1/A2: at the open end of the coffee table, facing it.
                 candidates.append((target_u + side * (target_half + gap + half_d), target_v,
@@ -574,15 +628,65 @@ class _Planner:
 
         return self._on_wall(item, kind, spec, walls, aim=aim, relation=relation)
 
+    def place_shelf(self, item, spec):
+        role = spec.get("shelf_role", "bookshelf")
+        if role == "media" and self.media:
+            return self.place_storage(item, "shelf", spec)
+        walls = list(self.walls)
+        if self.sofa:
+            walls.sort(key=lambda w: abs((self.sofa.centre - w.origin) @ w.inward))
+        if role == "divider":
+            sizes = self.geometry.room_dimensions
+            if not all(((sizes.get(a) or {}).get("value_m") or 0) >= 6 for a in ("width", "length")):
+                return None
+            for wall in self._choices(spec, walls):
+                centre = self._centre_of(wall)
+                for gap in (1.2, 1.8, 2.4):
+                    rear = wall.origin + centre * wall.right + gap * wall.inward
+                    rect = _rect(rear, wall.inward, wall.right, item.width_m, item.depth_size_m)
+                    placed = self._try(item, "shelf", rect, wall.inward, wall.right,
+                                       free=True, relation={"rule": "divider"})
+                    if placed:
+                        return placed
+            return None
+        if role == "display":
+            return self.place_storage(item, "shelf", spec)
+        return self._on_wall(item, "shelf", spec, self._choices(spec, walls),
+                             aim=self._aim_at(self.sofa.centre) if self.sofa else None)
+
     def place_on_wall(self, item, kind, spec):
         return self._on_wall(item, kind, spec, self._choices(spec, self.walls))
 
 
-def plan_placements(placements, specs, geometry):
+def _reserve_fixed(planner, item):
+    if item.depth_size_m is None:
+        raise PlacementConflict([{"label": item.label, "reason": "depth_required",
+                                  "message": "Supply footprint depth to check the fixed placement."}])
+    facing = _unit(np.cross(item.right_axis, planner.up))
+    rear = item.base_m - facing * item.depth_size_m
+    rect = _rect(rear, item.right_axis, facing, item.width_m, item.depth_size_m)
+    if not planner._fits(item.kind, [rect], None, 0., item.height_m, True, False):
+        raise PlacementConflict([{"label": item.label, "reason": "no_supported_placement",
+                                  "message": "The fixed footprint overlaps furniture or a wall."}])
+    planner.placed.append(_Placed(item, item.kind, [rect], 0., item.height_m, None,
+                                  rear, item.right_axis, facing, True))
+    item.footprint = rect
+
+
+def check_fixed_placements(items, geometry):
+    planner = _Planner(geometry)
+    for item in items:
+        _reserve_fixed(planner, item)
+    if geometry.walls and _walkway(geometry, items)[0] < .8:
+        raise PlacementConflict([{"reason": "no_supported_placement",
+                                  "message": "The fixed group blocks the 80 cm approach."}])
+
+
+def _plan_once(placements, specs, geometry, fixed=()):
     """Place furniture following the living-room rule set.
 
     Order: sofa, lowboard, coffee table, side tables and ottoman, armchair,
-    sideboard and shelves, then everything else. The sofa, lowboard and
+    sideboard, highboard and shelves, then everything else. The sofa, lowboard and
     storage stand against walls; the coffee table, side tables, ottoman and
     armchair are placed from the sofa. A placement's `kind` is its furniture
     type slug (prompt_builder.TYPES); without one, a piece is placed against
@@ -603,9 +707,14 @@ def plan_placements(placements, specs, geometry):
         raise PlacementConflict([{"reason": "walls_unavailable",
                                   "message": "No supported wall planes; supply clearer room views."}])
     planner = _Planner(geometry)
+    for item in fixed:
+        _reserve_fixed(planner, item)
 
     def rank(index):
         kind = getattr(placements[index], "kind", None)
+        spec = specs[index] if index < len(specs) else {}
+        if kind == "shelf" and spec.get("shelf_role") == "media":
+            return 1.5, -placements[index].width_m
         return RANK.get(kind, OTHER_RANK), -placements[index].width_m
 
     for index in sorted(range(len(placements)), key=rank):
@@ -618,7 +727,15 @@ def plan_placements(placements, specs, geometry):
             continue
         on_wall = spec.get("wall_id") is not None or spec.get("wall_offset_m") is not None
         if kind == "sofa":
-            placed = planner.place_sofa(item, spec)
+            if spec.get("chaise_side") and not (spec.get("_corner") or spec.get("_floating")):
+                placed = None
+                for _, candidate in sorted(_sectional_positions(item, spec, geometry),
+                                           key=lambda pair: -pair[0]):
+                    placed = planner.place_sofa(item, candidate)
+                    if placed:
+                        break
+            else:
+                placed = planner.place_sofa(item, spec)
         elif kind == "lowboard":
             placed = planner.place_media(item, spec)
         elif kind in SOFA_RELATIVE and planner.sofa is not None and not on_wall:
@@ -626,6 +743,8 @@ def plan_placements(placements, specs, geometry):
             if placed is None and kind == "armchair":
                 # A3: a reading corner on a free wall instead.
                 placed = planner.place_storage(item, kind, spec)
+        elif kind == "shelf":
+            placed = planner.place_shelf(item, spec)
         elif kind in STORAGE:
             placed = planner.place_storage(item, kind, spec)
         else:
@@ -644,4 +763,195 @@ def plan_placements(placements, specs, geometry):
                            "options": options})
     if issues:
         raise PlacementConflict(issues)
+    return placements
+
+
+def _sectional_positions(item, spec, geometry):
+    """Anchor the return side of the actual product to an adjoining wall."""
+    sign = 1 if spec["chaise_side"] == "right" else -1
+    gap = spec.get("wall_gap_m", DEFAULT_WALL_GAP_M)
+    for wall in geometry.walls:
+        if spec.get("wall_id") not in (None, wall.id):
+            continue
+        rear = wall.origin + gap * wall.inward
+        for side in geometry.walls:
+            alignment = wall.right @ side.inward
+            if alignment * sign > -.98:
+                continue
+            # Intersect the wall baseline with the adjacent wall offset by gap.
+            elbow_offset = (gap - (rear - side.origin) @ side.inward) / alignment
+            offset = elbow_offset - sign * item.width_m / 2
+            elbow = rear + elbow_offset * wall.right
+            along = (elbow - side.origin) @ side.right
+            end = along + item.depth_size_m * (wall.inward @ side.right)
+            if min(along, end) < side.start_m - .35 or max(along, end) > side.end_m + .35:
+                continue
+            if spec.get("wall_offset_m") is None or abs(offset - spec["wall_offset_m"]) <= .05:
+                yield float(elbow[2]), dict(spec, wall_id=wall.id, wall_offset_m=offset, _corner=True,
+                                            _return_wall=_wall_side(side))
+
+    dims = getattr(geometry, "room_dimensions", {}) or {}
+    if all(((dims.get(axis) or {}).get("value_m") or 0) >= 6
+           for axis in ("width", "length")):
+        for wall in geometry.walls:
+            if spec.get("wall_id") not in (None, wall.id):
+                continue
+            opposite = [w for w in geometry.walls if _opposite(wall, w)]
+            if opposite:
+                span = min((w.origin - wall.origin) @ wall.inward for w in opposite)
+                yield -np.inf, dict(spec, wall_id=wall.id, _floating=True,
+                                    wall_gap_m=max(.8, (span - item.depth_size_m) / 2))
+
+
+def _walkway(geometry, items):
+    """Clearance from the camera side to the seating group on a 5 cm floor map.
+
+    The camera-side approach is a proxy when the photos do not locate a door.
+    """
+    import cv2
+
+    sofa = next((p for p in items if p.kind == "sofa"), items[0] if items else None)
+    if sofa is None:
+        return .9, 0.
+    up = geometry.normal
+    forward = _unit(np.array([0., 0., 1.]) - up * up[2])
+    axes = np.column_stack((_unit(np.cross(forward, up)), forward))
+    origin = -geometry.camera_height_m * up
+    points = [origin]
+    for w in geometry.walls:
+        points.extend((w.origin + w.right * w.start_m, w.origin + w.right * w.end_m))
+    # The near edge of the visible floor can extend past the measured wall
+    # segments. Include supported floor points inside all measured wall planes.
+    width_px, height_px = geometry.size
+    for x in np.linspace(0, width_px - 1, 25):
+        if geometry.floor_y_at(x) < height_px - 1:
+            try:
+                point = geometry.floor_point(x, height_px - 1) / geometry.units_per_metre
+            except ValueError:
+                continue
+            if all((point - w.origin) @ w.inward >= 0 for w in geometry.walls):
+                points.append(point)
+    xy = (np.asarray(points) - origin) @ axes
+    lo, hi = xy.min(0) - .1, xy.max(0) + .1
+    step = max(.05, max(hi - lo) / 800)
+    def pixels(coords):
+        return np.rint((coords - lo) / step).astype(np.int32)
+    width, height = pixels(hi) + 1
+    floor = np.zeros((height, width), np.uint8)
+    cv2.fillConvexPoly(floor, cv2.convexHull(pixels(xy)), 1)
+    # Establish the approach on the empty floor. A blocked entry must not
+    # silently move the starting point to the other side of a new obstacle.
+    empty_distance = cv2.distanceTransform(floor, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * step
+    for item in items:
+        if item.mount_height_m >= 2:
+            continue
+        for part in item.footprint_parts or (item.footprint,):
+            cv2.fillConvexPoly(floor, pixels((part - origin) @ axes), 0)
+    doors = []
+    for feature, wall, rect in _feature_zones(geometry):
+        if feature["type"] == "door":
+            # Test access from inside the swing envelope, clear of the wall.
+            point = rect.mean(0) + wall.inward * max(0., .5 - feature["depth_m"] / 2)
+            doors.append(pixels((point - origin) @ axes))
+        elif feature.get("bottom_m", 0.) < 2:
+            cv2.fillConvexPoly(floor, pixels((rect - origin) @ axes), 0)
+    distance = cv2.distanceTransform(floor, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * step
+    near_seat = np.zeros_like(floor)
+    for part in sofa.footprint_parts or (sofa.footprint,):
+        cv2.fillConvexPoly(near_seat, pixels((part - origin) @ axes), 1)
+    reach = cv2.distanceTransform(1 - near_seat, cv2.DIST_L2, 5) * step <= 1.
+    for passage in (.90, .80):
+        clear = (distance >= passage / 2).astype(np.uint8)
+        yy, xx = np.nonzero(empty_distance >= passage / 2)
+        if not len(xx):
+            continue
+        start = np.argmin((xx * step + lo[0]) ** 2 + (yy * step + lo[1]) ** 2)
+        _, components = cv2.connectedComponents(clear, connectivity=4)
+        camera_label = components[yy[start], xx[start]]
+        if not doors and camera_label == 0:
+            continue
+        connected = components == camera_label
+        if doors:
+            if any(not (0 <= x < width and 0 <= y < height) for x, y in doors):
+                continue
+            x, y = doors[0]
+            label = components[y, x]
+            if label == 0 or any(components[y, x] != label for x, y in doors):
+                continue
+            connected = components == label
+        if np.any(connected & reach):
+            return passage, float(connected.sum() * step ** 2)
+    return 0., 0.
+
+
+def plan_placements(placements, specs, geometry, fixed=()):
+    specs = [specs[i] if i < len(specs) else {} for i in range(len(placements))]
+    anchor = next((i for i, (p, spec) in enumerate(zip(placements, specs))
+                   if p.kind == "sofa" and spec.get("chaise_side")
+                   ), None)
+    if not geometry.walls or not any(item.kind == "sofa" for item in placements):
+        result = _plan_once(placements, specs, geometry, fixed)
+        if _walkway(geometry, [*result, *fixed])[0] < .8:
+            raise PlacementConflict([{"reason": "no_supported_placement",
+                                      "message": "The group blocks the 80 cm approach."}])
+        return result
+    if anchor is None:
+        anchor = next(i for i, item in enumerate(placements) if item.kind == "sofa")
+        original = specs[anchor]
+        choices = [(0., original)]
+        if original.get("wall_offset_m") is None and not original.get("wall_id"):
+            for wall in geometry.walls:
+                half = placements[anchor].width_m / 2 + .05
+                for offset in (wall.start_m + half, wall.end_m - half,
+                               (wall.start_m + wall.end_m) / 2):
+                    choices.append((0., dict(original, wall_id=wall.id, wall_offset_m=offset)))
+    else:
+        choices = ((depth, dict(candidate, _table_offset=offset, _chair_offset=chair))
+                   for depth, candidate in _sectional_positions(placements[anchor], specs[anchor], geometry)
+                   for offset in (1., .5, 0.)
+                   for chair in (1., 2., 3., 0.))
+    best = None
+    best_score = None
+    failure = None
+    for depth, sofa_spec in choices:
+        trial = [replace(item) for item in placements]
+        trial_specs = specs.copy()
+        trial_specs[anchor] = sofa_spec
+        try:
+            _plan_once(trial, trial_specs, geometry, fixed)
+        except PlacementConflict as exc:
+            if failure is None or len(exc.issues) < len(failure.issues):
+                failure = exc
+            continue
+        passage, open_area = _walkway(geometry, [*trial, *fixed])
+        if passage < .8:
+            failure = PlacementConflict([{"index": anchor, "reason": "no_supported_placement",
+                                          "message": "No 80 cm approach to the seating group."}])
+            continue
+        # Compare complete groups at similar camera depths by open space
+        # between the seating group and the opposite wall.
+        wall = next(w for w in geometry.walls if w.id == trial[anchor].wall_id)
+        parts = [item.footprint for item in trial if item.kind in SEATING_GROUP]
+        opposite = [w for w in geometry.walls if _opposite(wall, w)]
+        clearance = min((np.min((poly - w.origin) @ w.inward)
+                         for poly in parts for w in opposite), default=0.)
+        oven_facing = any(f["type"] == "oven" and _opposite(wall, oven_wall)
+                          for f, oven_wall, _ in _feature_zones(geometry))
+        depth_group = round(depth) if np.isfinite(depth) else depth
+        score = (bool(sofa_spec.get("_floating") and oven_facing), depth_group,
+                 sofa_spec.get("_table_offset", 0.), passage,
+                 -abs(sofa_spec.get("_chair_offset", 1.) - 2.), open_area, clearance, depth)
+        if sofa_spec is specs[anchor]:
+            best = trial
+            break
+        if best_score is None or score > best_score:
+            best_score, best = score, trial
+    if best is None:
+        if failure:
+            raise failure
+        raise PlacementConflict([{"index": anchor, "label": placements[anchor].label,
+                                  "reason": "no_supported_placement",
+                                  "message": "No supported corner fits the sectional."}])
+    for item, chosen in zip(placements, best):
+        vars(item).update(vars(chosen))
     return placements

@@ -113,6 +113,10 @@ def validate_placement(spec, index, require_size=True):
     # An L-sofa's chaise, on the left or right as seen facing the sofa (the
     # way its product photo shows it). With it, the planner keeps the inner
     # corner of the L free for the coffee table.
+    if spec.get("shelf_role") not in (None, "media", "bookshelf", "display", "divider", "floating", "tall"):
+        raise bad_request(f"placements[{index}].shelf_role is unknown")
+    if spec.get("shelf_role") == "floating" and not spec.get("mount_height_m"):
+        raise bad_request(f"placements[{index}] needs a mounting height for a floating shelf")
     if spec.get("chaise_side") not in (None, "left", "right"):
         raise bad_request(f"placements[{index}].chaise_side must be 'left' or 'right'")
     if spec.get("type") is not None and not isinstance(spec["type"], str):

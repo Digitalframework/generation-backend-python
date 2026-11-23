@@ -12,7 +12,7 @@ from app import generate_routes as routes
 from app import job_runner
 from app.composite import CompositeResult
 from app.errors import UpstreamError
-from app.flux import ContentModerated
+from app.image_generation import ContentModerated
 from app.job_store import CHARGING, DONE, FAILED, QUEUED
 
 
@@ -34,9 +34,11 @@ def pipeline(app, monkeypatch):
     user = {"id": "user-1"}
     monkeypatch.setattr(app.extensions["verifier"], "verify", lambda token: user)
     monkeypatch.setattr(routes, "_client", lambda: account)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     monkeypatch.setattr(routes, "_images", lambda: SimpleNamespace(
         fetch=lambda token, ids: [({"id": 1, "name": "chair"}, photo("orange").getvalue())]))
+    monkeypatch.setattr(routes, "render_grid", lambda geometry, photo: (
+        Image.new("RGBA", photo.size), None))
     monkeypatch.setattr(routes, "solve_scene", Mock(return_value=object()))
     monkeypatch.setattr(routes, "_catalogue_placements", Mock(return_value=[]))
     monkeypatch.setattr(routes, "compose", Mock(return_value=CompositeResult(

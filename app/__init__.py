@@ -9,7 +9,7 @@ from .auth import TokenVerifier
 from .auth_client import AuthServiceClient
 from .dispatch import create_dispatcher
 from .errors import AppError
-from .flux import FluxClient
+from .image_generation import create_image_generator
 from .image_client import ImageServiceClient
 from .job_store import create_job_store
 from .logctx import install as install_log_context
@@ -23,7 +23,7 @@ def create_app(config=None):
     app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
     app.extensions["verifier"] = TokenVerifier(config)
     app.extensions["auth_client"] = AuthServiceClient(config)
-    app.extensions["flux"] = FluxClient(config)
+    app.extensions["image_generator"] = create_image_generator(config)
     app.extensions["images"] = ImageServiceClient(config)
     # Generation jobs: where they are recorded, where their images go, and what
     # runs them. All three follow config.TASKS_MODE (local | inline | cloud).

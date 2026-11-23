@@ -1,4 +1,4 @@
-"""FLUX.2 generation, over a composite of catalogue furniture in a room.
+"""FLUX.2 generation, from a gridded room photo and catalogue product references.
 
 The endpoint runs four steps, in this order and for a reason:
 
@@ -8,17 +8,13 @@ The endpoint runs four steps, in this order and for a reason:
        GET /api/images/batch for the metadata, then /{id}/content for the PNGs.
        The stored width_cm/height_cm are what let the pieces be placed at the
        right scale from an id alone;
-    3. composite them into the room photograph with the perspective fit in
-       app/composite.py — locally, no API call, so a bad geometry costs nothing;
-    4. send that composite to FLUX.2 as its reference image, which is what
-       turns a pasted-in cutout into a photograph.
+    3. plan the pieces in metres and draw the floor grid on the main photo;
+    4. send that photo, the product references and the layout to FLUX.2.
 
 Multipart:
 
-    prompt          text; the composite goes in as "image 1"
-    image_ids       catalogue ids, "3,7" or a JSON array. Required — this
-                    endpoint always composites at least one catalogue piece
-                    into the room before calling FLUX.
+    prompt          text; the room with the floor guide goes in as "image 1"
+    image_ids       required catalogue ids, "3,7" or a JSON array
     placements      JSON array, one entry per id in the same order, all keys
                     optional — wall_id, wall_offset_m, wall_gap_m,
                     mount_height_m, width_m, height_m, depth_m, light_from,
@@ -75,21 +71,22 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
-from flask import Blueprint, current_app, g, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request, send_file
 
 from .auth import require_auth
-from .composite import Placement, compose, load_cutout
+from .composite import CompositeResult, Placement, compose, load_cutout, placement_records
+from .floor_grid import mark_footprint, recover_corner_geometry, render_grid
 from .errors import AppError, InsufficientTokens
 from .flux import MAX_REFERENCES
 from .job_store import QUEUED, public_view
 from .logctx import job_context, stage
-from .prompt_builder import (build_prompt, intro_block, reference_from_catalogue,
+from .prompt_builder import (build_prompt, catalogue_layout_spec, intro_block, reference_from_catalogue,
                              resolve_type)
 from .storage import png_bytes
 
 from .vggt_scene import solve_scene
 from . import sam_selection
-from .placement_plan import plan_placements, PlacementConflict
+from .placement_plan import check_fixed_placements, plan_placements, PlacementConflict
 from .scene_validation import bad_request as _bad
 from .scene_validation import json_field, validate_placement
 
@@ -105,8 +102,8 @@ def _client():
     return current_app.extensions["auth_client"]
 
 
-def _flux():
-    return current_app.extensions["flux"]
+def _image_generator():
+    return current_app.extensions["image_generator"]
 
 
 def _images():
@@ -260,7 +257,9 @@ def _size_m(spec, metadata, key, cm_key, label):
     return metres
 
 
-def _catalogue_placements(fetched, specs, geometry, edits=()):
+def _catalogue_placements(fetched, specs, geometry, edits=(), load_images=True):
+    specs = [catalogue_layout_spec(metadata, specs[i] if i < len(specs) else {})
+             for i, (metadata, _) in enumerate(fetched)]
     placements = []
     for index, (metadata, content) in enumerate(fetched):
         spec = specs[index] if index < len(specs) else {}
@@ -274,7 +273,7 @@ def _catalogue_placements(fetched, specs, geometry, edits=()):
             raise _bad(f"placements[{index}].type: {exc}") from None
 
         try:
-            cutout = load_cutout(io.BytesIO(content))
+            cutout = load_cutout(io.BytesIO(content)) if load_images else None
         except ValueError as exc:
             # The catalogue's picture, not the caller's request: the piece has
             # no separable foreground, which no change to the call would fix.
@@ -346,12 +345,14 @@ def _catalogue_placements(fetched, specs, geometry, edits=()):
     if planned:
         try:
             plan_placements([placements[i] for i in planned],
-                            [specs[i] if i < len(specs) else {} for i in planned], geometry)
+                            [specs[i] if i < len(specs) else {} for i in planned], geometry, fixed=positioned)
         except PlacementConflict as exc:
             for issue in exc.issues:  # report indices into image_ids, not the subset
                 if "index" in issue:
                     issue["index"] = planned[issue["index"]]
             raise
+    elif positioned:
+        check_fixed_placements(positioned, geometry)
     return [placements[i] for i in planned] + positioned
 
 
@@ -511,15 +512,15 @@ def _user_camera_height():
     return height * ratio
 
 
-def _composite(ids, specs, scenes, names, camera_height, token, edits=None):
-    """Fetch `ids` from the catalogue and paste them into the room.
+def _composite(ids, specs, scenes, names, camera_height, token, edits=None, guide=False, features=None):
+    """Plan the catalogue pieces and prepare the requested room reference.
 
     Returns `(result, geometry, names, fetched)`: the prompt builder needs the
     same geometry and the same catalogue rows the composite was built from, and
     re-fetching them would risk the prompt and the picture disagreeing.
 
-    All room views condition VGGT. Catalogue cutouts are warped into the
-    first view, and that composite becomes FLUX's first reference image.
+    All room views condition VGGT. Generation uses the first view with its
+    floor grid. The plan preview uses the projected catalogue cutouts.
     With `edits`, the furniture they replace is erased from that view first,
     and their pieces stand at the given floor positions (see `_place_at`).
     VGGT still sees the original photos: an inpainted patch is no evidence
@@ -543,9 +544,17 @@ def _composite(ids, specs, scenes, names, camera_height, token, edits=None):
             status=503, code="geometry_unavailable",
         ) from exc
 
+    grid_geometry = geometry  # Use the same grid coordinates as the validation endpoint.
+    if any(catalogue_layout_spec(metadata, specs[i] if i < len(specs) else {}).get("chaise_side")
+           for i, (metadata, _) in enumerate(fetched)):
+        geometry = recover_corner_geometry(geometry, scenes[0])
+    if features:
+        if any(f["wall_id"] not in {w.id for w in geometry.walls} for f in features):
+            raise _bad("A measured room feature references an unknown wall")
+        geometry = replace(geometry, room_features=features)
     try:
         with stage(log, "placement planning", pieces=len(fetched)):
-            placements = _catalogue_placements(fetched, specs, geometry, edits or [])
+            placements = _catalogue_placements(fetched, specs, geometry, edits or [], not guide)
     except PlacementConflict as exc:
         raise AppError(str(exc), status=422, code="placement_conflict",
                        details={"issues": exc.issues}) from None
@@ -556,7 +565,34 @@ def _composite(ids, specs, scenes, names, camera_height, token, edits=None):
             canvas = _erase(scenes[0], edits)
     try:
         with stage(log, "composite"):
-            result = compose(canvas, placements, geometry)
+            if guide:
+                overlay, grid = render_grid(grid_geometry, photo=scenes[0])
+                canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+                # Temporarily skip furniture cutouts in the FLUX room reference.
+                # result = compose(canvas, placements, geometry)
+                result = CompositeResult(canvas, Image.new("L", canvas.size),
+                                         placement_plan=placement_records(placements))
+                for entry in result.placement_plan:
+                    item = placements[entry["index"]]
+                    points = item.footprint if item.footprint is not None else [item.base_m]
+                    if not item.mount_height_m:
+                        mark_footprint(canvas, geometry, item)
+                        entry["grid_area"] = grid.area(points)
+                    if item.footprint_parts:
+                        entry["grid_runs"] = [grid.area(part) for part in item.footprint_parts]
+                        if item.relation.get("return_wall"):
+                            body, turn = item.footprint_parts
+                            elbow = (turn[0] + turn[1] + body[3] - body[0]) / 2
+                            corner_index = 1 if item.relation["chaise_side"] == "right" else 0
+                            if body[corner_index, 2] > 0:
+                                corner_px = geometry._project(body[corner_index] * geometry.units_per_metre)
+                                if all(0 <= v < n for v, n in zip(corner_px, canvas.size)):
+                                    entry["corner_percent"] = tuple(
+                                        round(100 * v / n) for v, n in zip(corner_px, canvas.size))
+                            tips = [2 * part.mean(axis=0) - elbow for part in (body, turn)]
+                            entry["run_cells"] = [grid.area([pt]) for pt in (elbow, *tips)]
+            else:
+                result = compose(canvas, placements, geometry)
     except ValueError as exc:
         raise _bad(str(exc)) from None
     return result, geometry, names, fetched
@@ -584,6 +620,28 @@ def _reconstruct(scenes, camera_height):
         return solve_scene(scenes[:1], camera_height_m=camera_height)
 
 
+def _room_features():
+    """Optional measured wall-relative openings, obstacles and stove clearances."""
+    features = json_field("room_features", required=False)
+    if features is None:
+        return []
+    if not isinstance(features, list) or len(features) > 64:
+        raise _bad("room_features must be a list of at most 64 measured zones")
+    for feature in features:
+        if not isinstance(feature, dict) or feature.get("type") not in (
+                "door", "window", "obstacle", "oven"):
+            raise _bad("Invalid room feature type")
+        if not isinstance(feature.get("wall_id"), str):
+            raise _bad("Each room feature needs a reconstructed wall_id")
+        for key in ("wall_offset_m", "width_m", "depth_m", "height_m", "bottom_m"):
+            value = feature.get(key, 0 if key == "bottom_m" else None)
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or (key in ("width_m", "depth_m", "height_m") and value <= 0)
+                    or (key == "bottom_m" and value < 0)):
+                raise _bad(f"Invalid measured room feature {key}")
+    return features
+
+
 def _placement_specs(ids):
     specs = json_field("placements", required=False) or []
     if not isinstance(specs, list) or len(specs) > len(ids):
@@ -603,7 +661,7 @@ def placement_preview():
     edits = _edits(ids)
     scenes, names = _scenes()
     result, geometry, _names, _fetched = _composite(
-        ids, specs, scenes, names, camera_height, g.token, edits
+        ids, specs, scenes, names, camera_height, g.token, edits, False, _room_features()
     )
     return jsonify(status="ready", camera_height_m=camera_height,
                    placements=result.placement_plan,
@@ -613,6 +671,50 @@ def placement_preview():
                            "residual_m": w.residual_m} for w in geometry.walls],
                    limitations=["Geometric wall candidates; doors/windows are not segmented.",
                                 "Scale assumes a chest-held camera at user_height * CHEST_HEIGHT_RATIO; cutouts remain flat guides."])
+
+
+@bp.post("/generate/grid")
+@require_auth
+def floor_grid_overlay():
+    """The 80 cm floor checkerboard for the main photo, as a transparent PNG.
+
+    For checking the room before generating: no catalogue fetch, no FLUX call,
+    no token debit. Same `rooms` and `user_height` as /generate, so the board
+    shows exactly the geometry a generation would use. Grid size and alignment
+    come back in X-Grid-* headers.
+    """
+    camera_height = _user_camera_height()
+    scenes, _names = _scenes()
+    try:
+        geometry = _reconstruct(scenes, camera_height)
+        with stage(log, "floor grid", views=len(scenes)):
+            overlay, grid = render_grid(geometry, photo=scenes[0])
+    except ValueError as exc:
+        raise AppError(f"the room could not be reconstructed: {exc}",
+                       status=422, code="scene_unsolvable") from None
+    except ImportError as exc:
+        raise AppError("room reconstruction dependencies are unavailable",
+                       status=503, code="geometry_unavailable") from exc
+
+    preview_key = f"validations/{uuid.uuid4().hex}/checkerboard.png"
+    preview = Image.alpha_composite(scenes[0].convert("RGBA"), overlay).convert("RGB")
+    current_app.extensions["storage"].put(preview_key, png_bytes(preview), "image/png")
+    log.info("Saved validation checkerboard to %s", preview_key)
+
+    response = send_file(io.BytesIO(png_bytes(overlay)), mimetype="image/png")
+    headers = {
+        "X-Grid-Preview-Key": preview_key,
+        "X-Grid-Columns": str(grid.columns),
+        "X-Grid-Rows": str(grid.rows),
+        "X-Grid-Cell-Size-M": f"{grid.cell_m:g}",
+        "X-Grid-Last-Cell": grid.label(grid.columns - 1, grid.rows - 1),
+        "X-Grid-Aligned-To": grid.aligned_to,
+        "X-Camera-Height-M": f"{camera_height:.3f}",
+    }
+    response.headers.update(headers)
+    response.headers["Access-Control-Expose-Headers"] = ", ".join(headers)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.post("/generate")
@@ -645,6 +747,7 @@ def generate():
     specs = _placement_specs(ids)
     edits = _edits(ids)
 
+    features = _room_features()
     uploads = request.files.getlist("references")
     # Image 1 guides layout; original catalogue photos preserve product identity.
     reference_count = 1 + len(ids) + len(uploads)
@@ -704,6 +807,7 @@ def generate():
         "image_ids": ids,
         "placements": specs,
         "edits": edits,
+        "room_features": features,
         "camera_height_m": camera_height,
         "scene_names": scene_names,
         "aspect_ratio": aspect_ratio,
@@ -758,7 +862,7 @@ def run_generation(params, scenes, uploads, token):
     # First, so the prompt can call it "image 1" — the room is what the
     # generation is conditioned on.
     composited, geometry, scene_names, fetched = _composite(
-        ids, specs, scenes, params["scene_names"], params["camera_height_m"], token, edits
+        ids, specs, scenes, params["scene_names"], params["camera_height_m"], token, edits, True, params.get("room_features")
     )
     references = [composited.image]
 
@@ -819,9 +923,9 @@ def run_generation(params, scenes, uploads, token):
     log.info("================ PROMPT END ================")
 
     aspect_ratio = params["aspect_ratio"] or _aspect_ratio_for(composited.image)
-    with stage(log, "FLUX generation", references=len(references),
+    with stage(log, "image generation", references=len(references),
                aspect_ratio=aspect_ratio, seed=params["seed"]):
-        image = _flux().generate(
+        image = _image_generator().generate(
             full_prompt,
             references=references,
             seed=params["seed"],
@@ -829,7 +933,7 @@ def run_generation(params, scenes, uploads, token):
             output_format=params["output_format"],
             safety_tolerance=params["safety_tolerance"],
         )
-    log.info("FLUX result %dx%d", image.width, image.height)
+    log.info("Generated image %dx%d", image.width, image.height)
 
     return {
         "image": image,
@@ -979,17 +1083,19 @@ def _fixed_positions_prompt(plan, geometry, fetched, ids):
         image_index = next((index for key, (_name, index) in names.items()
                             if f"(id {key})" in label), None)
         source = f" (image {image_index})" if image_index else ""
+        anchor = entry.get("grid_area")
+        grid_note = f" Its floor footprint lies within {anchor}." if anchor else ""
         lines.append(
             f"* {label}{source}: stands {_where(foot_x, foot_y)} — its feet at "
             f"{foot_x:.0%} from the left and {foot_y:.0%} from the top; it fills the "
             f"area from {max(x0, 0):.0%} to {min(x1, 1):.0%} across and "
-            f"{max(y0, 0):.0%} to {min(y1, 1):.0%} down."
+            f"{max(y0, 0):.0%} to {min(y1, 1):.0%} down.{grid_note}"
         )
     if not lines:
         return ""
     return (
         "# FIXED POSITIONS — HIGHEST PRIORITY\n"
-        "The user placed these pieces by hand. Image 1 shows each one at its final "
+        "The user selected these positions by hand. Place each piece at the specified "
         "spot and size. Each one stays exactly there, at the same place and size in "
         "the frame, even where another spot would look more natural. These positions "
         "take priority over the layout below.\n"
@@ -1029,5 +1135,5 @@ def quote():
         cost=cost,
         balance=balance,
         sufficient=balance >= cost,
-        apiConfigured=_flux().configured,
+        apiConfigured=_image_generator().configured,
     )

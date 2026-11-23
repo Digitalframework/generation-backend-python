@@ -493,6 +493,14 @@ class SceneGeometry:
     _K_inv: np.ndarray = field(default=None, repr=False)
     room_dimensions: dict = field(default_factory=dict)
     walls: list = field(default_factory=list)
+    # Pixels on the floor plane at depth-map resolution (bool, rows x cols).
+    floor_mask: np.ndarray = field(default=None, repr=False)
+    # Height above the floor plane in metres per pixel, same resolution; NaN
+    # where VGGT is unsure. The floor grid cuts out objects standing on the
+    # floor from it (floor_grid.objects_mask).
+    height_map_m: np.ndarray = field(default=None, repr=False)
+
+    room_features: list = field(default_factory=list)
 
     def __post_init__(self):
         self._K_inv = np.linalg.inv(self.K)
@@ -689,7 +697,12 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
         floor_v = np.clip(floor_v, 0, scene.height - 1)
         walls = fit_walls(all_points, all_conf, normal, camera_height_m,
                           distance / camera_height_m, MIN_CONFIDENCE)
-        solved = (K, normal, distance, floor_v, dimensions, walls)
+        height_above = points @ normal + distance  # model units; floor is 0
+        on_plane = np.abs(height_above) < FLOOR_TOLERANCE * abs(distance)
+        on_plane &= conf > MIN_CONFIDENCE
+        height_map = height_above * camera_height_m / abs(distance)
+        height_map = np.where(conf > MIN_CONFIDENCE, height_map, np.nan)
+        solved = (K, normal, distance, floor_v, dimensions, walls, on_plane, height_map)
         with _SOLVED_LOCK:
             _SOLVED[key] = solved
             while len(_SOLVED) > _SOLVED_MAX:
@@ -701,7 +714,7 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
                 f"({rows_small} depth rows)"
             )
 
-    K, normal, distance, floor_v, dimensions, walls = solved
+    K, normal, distance, floor_v, dimensions, walls, on_plane, height_map = solved
     geometry = SceneGeometry(
         K=K,
         normal=normal,
@@ -712,6 +725,8 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
         model=model,
         room_dimensions=dimensions,
         walls=walls,
+        floor_mask=on_plane,
+        height_map_m=height_map,
     )
     if verbose:
         print(

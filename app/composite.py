@@ -72,6 +72,9 @@ class Placement:
     kind: str = None  # furniture type slug (prompt_builder.TYPES); drives the layout rules
     relation: dict = None  # how the planner placed it, for the prompt; None if hand-placed
 
+    footprint_parts: tuple = ()  # main seating run and return of a sectional
+    footprint: np.ndarray = None  # planned rectangle on the floor in camera-frame metres
+
     @property
     def casts_shadow(self):
         return self.shadow_core > 0 or self.shadow_ambient > 0
@@ -215,6 +218,15 @@ def _apply_shadow(scene_rgb, shadow):
 # --------------------------------------------------------------------------- #
 # 3. composite
 # --------------------------------------------------------------------------- #
+def placement_records(placements):
+    return [{"index": index, "label": item.label, "wall_id": item.wall_id,
+             "base_m": item.base_m.tolist(), "right_axis": item.right_axis.tolist(),
+             "width_m": item.width_m, "height_m": item.height_m,
+             "depth_m": item.depth_size_m, "mount_height_m": item.mount_height_m,
+             "type": item.kind, "relation": item.relation}
+            for index, item in enumerate(placements) if item.base_m is not None]
+
+
 def compose(scene, placements, geometry, verbose=False):
     """Composite every placement into `scene`, far to near.
 
@@ -279,13 +291,7 @@ def compose(scene, placements, geometry, verbose=False):
             layer = np.maximum(layer, np.array(shadow))
         mask = Image.fromarray(np.maximum(np.array(mask), layer))
 
-    plan = [{"index": index, "label": item.label, "wall_id": item.wall_id,
-             "base_m": item.base_m.tolist(), "right_axis": item.right_axis.tolist(),
-             "width_m": item.width_m, "height_m": item.height_m,
-             "depth_m": item.depth_size_m, "mount_height_m": item.mount_height_m,
-             "type": item.kind, "relation": item.relation}
-            for index, item in enumerate(placements) if item.base_m is not None]
-    return CompositeResult(image=comp, mask=mask, scale=scales, placement_plan=plan)
+    return CompositeResult(image=comp, mask=mask, scale=scales, placement_plan=placement_records(placements))
 
 
 # --------------------------------------------------------------------------- #

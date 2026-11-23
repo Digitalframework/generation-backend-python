@@ -154,7 +154,7 @@ TYPES = {
         FurnitureType(
             slug="sideboard",
             label="sideboard",
-            aliases=("sideboard", "credenza", "buffet", "anrichte", "highboard"),
+            aliases=("sideboard", "credenza", "buffet", "anrichte"),
             attributes=(
                 "Overall width, height and depth",
                 "Number of doors",
@@ -173,23 +173,25 @@ TYPES = {
             generic="generic oak sideboard",
         ),
         FurnitureType(
-            slug="dresser",
-            label="chest of drawers",
-            aliases=("dresser", "chest of drawers", "kommode", "schubladenkommode"),
+            slug="highboard",
+            label="highboard",
+            aliases=("highboard", "high board", "tall sideboard"),
             attributes=(
                 "Overall width, height and depth",
+                "Number of doors",
                 "Number of drawers",
-                "Number of drawer rows and columns",
-                "Drawer front style and gaps",
+                "Glass or open compartments, if present",
+                "Door style: flat, panelled, fluted, reeded or slatted",
+                "Door and drawer front alignment and gaps",
                 "Handle type, shape and finish",
                 "Handle placement",
-                "Plinth or legs",
+                "Plinth, base frame or legs",
                 "Leg shape, material and colour",
                 "Carcass material and finish",
                 "Wood grain direction, if wood",
-                "Top surface and edge profile",
+                "Top surface material and edge profile",
             ),
-            generic="generic white chest of drawers",
+            generic="generic oak highboard",
         ),
         FurnitureType(
             slug="wardrobe",
@@ -579,6 +581,7 @@ class Reference:
     image_index: int = None  # 1-based position in the FLUX reference list
     catalogue_id: object = None
     chaise_side: str = None  # "left" / "right", seen facing the sofa
+    seat_depth_cm: float = None
     _note: str = field(default="", repr=False)
 
     @property
@@ -605,6 +608,8 @@ class Reference:
             text += f", {self.dimension_text} (W × H × D)"
         if self.chaise_side:
             text += f", L-shaped with the chaise on the {self.chaise_side} as seen from the front"
+        if self.chaise_side and self.seat_depth_cm:
+            text += f", with a seating depth of {self.seat_depth_cm:g} cm"
         text += "."
         if self._note:
             text += " " + self._note
@@ -618,15 +623,17 @@ def intro_block(references, uploads=0):
     """The task, and one line per product. Goes first: FLUX weighs it most."""
     lines = [
         "# TASK",
-        "Image 1 is this room with the new furniture pasted in as flat placeholders at "
-        "their planned positions. Turn it into a photograph of the same room with these "
-        "exact products standing there:",
+        "Image 1 shows the room with a temporary floor grid. Furnish it with the "
+        "following products at the positions described in the layout:",
     ]
     lines += [ref.product_line() for ref in references]
     lines.append(
-        "The placeholders in image 1 give position, orientation and size; the product "
+        "Use the layout for placement and orientation. The product "
         "images give shape, configuration, colour, materials and details. Each product "
-        "keeps its stated dimensions."
+        "keeps its stated dimensions. The outlined floor footprints in image 1 are labelled by product. Place every listed product once, covering its outline at floor level. Remove the outlines and their names in the finished photograph. The coloured 80 cm checkerboard in image 1 is a "
+        "temporary placement guide. In the finished photograph remove every coloured tile, "
+        "grid line and coordinate label. Regenerate the exposed floor with its original "
+        "material, colour, grain direction and lighting, including contact shadows beneath the furniture."
     )
     if uploads:
         first = len(references) + 2
@@ -666,6 +673,16 @@ def _layout_sentence(entry, ref, sofa_l_shaped):
         return f"{name} stands against the {wall}, directly opposite the sofa, as the media wall."
     if rule == "next_to_media":
         return f"{name} stands against the {wall}, right next to the lowboard."
+    if rule == "open_sofa_end":
+        return f"{name} stands beyond the open end of the sofa, beside the seating group."
+    if relation.get("return_wall"):
+        other = relation["return_wall"]
+        return (f"Fit the outside elbow of {name.lower()} at the floor junction of the {wall} "
+                f"and the {other}. Its main run follows the {wall}; its return follows the "
+                f"{other}. Keep both outside edges against their respective baseboards.")
+    if rule == "in_front_of_sofa" and relation.get("return_gap_m", distance) != distance:
+        return (f"{name} stands toward the open centre of the seating group, {gap} from "
+                f"the seat front and about {_cm(relation['return_gap_m'])} cm from the return.")
     if rule == "in_front_of_sofa" and kind == "coffee table" and sofa_l_shaped:
         return (f"{name} stands in the inner corner of the L-shaped sofa, {gap} from the "
                 "front of the seat and from the chaise.")
@@ -675,6 +692,14 @@ def _layout_sentence(entry, ref, sofa_l_shaped):
         return f"{name} stands right beside the sofa's armrest{seen}."
     if rule == "beside_coffee_table":
         return f"{name} stands in front of the sofa, next to the coffee table{seen}."
+    if rule == "in_front_of_armchair":
+        return f"{name} stands in front of the armchair."
+    if rule == "divider":
+        return f"{name} divides the room into two accessible areas."
+    if rule == "floating_sofa":
+        return f"{name} stands away from the walls facing into the seating group."
+    if rule == "facing_sofa":
+        return f"{name} stands opposite the sofa, facing into the seating group."
     if rule == "near_sofa":
         return (f"{name} stands close to the sofa{seen}, turned toward the coffee table "
                 "so the seating forms one conversation group.")
@@ -711,12 +736,30 @@ def layout_block(plan, references):
     for entry in entries:
         sentence = _layout_sentence(entry, _reference_for(entry, references), sofa_l_shaped)
         if sentence:
+            if entry.get("corner_percent"):
+                x, y = entry["corner_percent"]
+                sentence += (f" In image 1 its outside elbow touches the marked corner at "
+                             f"{x}% across from the left and {y}% down from the top.")
+            cells = entry.get("run_cells")
+            if cells and all(cells):
+                elbow, main, turn = cells
+                sentence += (f" Follow the marked L: the centre of its elbow is in {elbow}; "
+                             f"the two runs extend from there toward {main} and {turn}, respectively.")
+            area = entry.get("grid_area")
+            if area:
+                if entry.get("grid_runs"):
+                    sentence += f" The outer bounds of its L on the guide are {area}."
+                else:
+                    sentence += f" Its planned floor area on the guide is {area}."
+            for run, cells in zip(("main seating run", "return"), entry.get("grid_runs", ())):
+                if cells:
+                    sentence += f" Its {run} lies within {cells}."
             sentences.append(sentence)
     types = {e["relation"].get("type") for e in entries}
     if {"sofa", "lowboard"} <= types:
         sentences.append("The view from the sofa to the media wall stays open.")
     sentences.append("Open floor stays visible between the pieces as a clear walkway, "
-                     "and every door can open freely.")
+                     "and keep door openings clear.")
     return "# LAYOUT\n" + "\n".join(sentences)
 
 
@@ -830,6 +873,22 @@ def build_prompt(
     return "\n\n".join(sections)
 
 
+def catalogue_layout_spec(metadata, spec):
+    """Apply the known sectional dimensions before planning or describing it."""
+    spec = spec or {}
+    name = str(metadata.get("name", "")).strip()
+    match = re.search(r"(?:^|_)sofal_(\d+(?:\.\d+)?)_(\d+(?:\.\d+)?)_(\d+(?:\.\d+)?)(?:$|_)", name, re.I)
+    if match:
+        width, height, seat = (float(cm) / 100 for cm in match.groups())
+        run = spec.get("width_m") or width
+        return {"height_m": height, "seat_depth_m": seat, "chaise_width_m": seat,
+                "chaise_side": "left", **spec, "width_m": run, "depth_m": run}
+    if str(metadata.get("name", "")).strip().casefold() == "x_sofa_267_90_95":
+        return {"depth_m": 2.67, "seat_depth_m": .95, "chaise_width_m": .95,
+                "chaise_side": "left", **(spec or {})}
+    return spec or {}
+
+
 def reference_from_catalogue(metadata, spec=None, image_index=None, filename=None):
     """Build a `Reference` from one catalogue row and its placement spec.
 
@@ -838,8 +897,8 @@ def reference_from_catalogue(metadata, spec=None, image_index=None, filename=Non
     metres are reused here rather than re-read, so the prompt cannot disagree
     with the geometry about how big a thing is.
     """
-    spec = spec or {}
     metadata = metadata or {}
+    spec = catalogue_layout_spec(metadata, spec)
 
     def _cm(spec_metres_key, spec_cm_key, metadata_key):
         if spec.get(spec_metres_key) is not None:
@@ -865,6 +924,7 @@ def reference_from_catalogue(metadata, spec=None, image_index=None, filename=Non
         image_index=image_index,
         catalogue_id=metadata.get("id"),
         chaise_side=spec.get("chaise_side"),
+        seat_depth_cm=_cm("seat_depth_m", "seat_depth_cm", "seatDepthCm"),
     )
 
 

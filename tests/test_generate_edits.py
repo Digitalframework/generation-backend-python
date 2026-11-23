@@ -77,9 +77,9 @@ def test_place_at_above_horizon_is_422():
     assert raised.value.status == 422 and raised.value.code == "position_off_floor"
 
 
-FETCHED = [({"id": 1, "name": "chair", "widthCm": 80, "heightCm": 100},
+FETCHED = [({"id": 1, "name": "chair", "widthCm": 80, "heightCm": 100, "depthCm": 80},
             photo("red").getvalue()),
-           ({"id": 2, "name": "lamp", "widthCm": 30, "heightCm": 150},
+           ({"id": 2, "name": "lamp", "widthCm": 30, "heightCm": 150, "depthCm": 30},
             photo("blue").getvalue())]
 
 
@@ -151,7 +151,7 @@ def wired(app, monkeypatch):
                                    [({"id": 7, "name": "chair"}, photo("red").getvalue())]))
     monkeypatch.setattr(app.extensions["verifier"], "verify", lambda token: {})
     monkeypatch.setattr(routes, "_client", lambda: account)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     monkeypatch.setattr(routes, "_composite", composite)
     monkeypatch.setattr(routes, "build_prompt", lambda *args, **kwargs: "room prompt")
     return SimpleNamespace(account=account, flux=flux, composite=composite)

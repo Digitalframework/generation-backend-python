@@ -11,6 +11,12 @@ from app import generate_routes as routes
 from app.composite import CompositeResult
 
 
+@pytest.fixture(autouse=True)
+def floor_guide(monkeypatch):
+    monkeypatch.setattr(routes, "render_grid", lambda geometry, photo: (
+        Image.new("RGBA", photo.size, (0, 0, 255, 128)), None))
+
+
 def photo(colour):
     stream = io.BytesIO()
     Image.new("RGB", (32, 24), colour).save(stream, format="PNG")
@@ -24,7 +30,7 @@ def test_room_uploads_reconstruct_and_composite_before_flux(
 ):
     geometry = object()
     reconstruction = Mock(return_value=geometry)
-    placements = [object()]
+    placements = [SimpleNamespace(base_m=None)]
     composite_image = Image.new("RGB", (32, 24), "purple")
     compose = Mock(return_value=CompositeResult(
         image=composite_image, mask=Image.new("L", composite_image.size, 0)
@@ -36,7 +42,7 @@ def test_room_uploads_reconstruct_and_composite_before_flux(
     account.spend.return_value = 93
     monkeypatch.setattr(app.extensions["verifier"], "verify", lambda token: {})
     monkeypatch.setattr(routes, "_client", lambda: account)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     monkeypatch.setattr(routes, "_images", lambda: SimpleNamespace(
         fetch=lambda token, ids: [({"id": 1, "name": "chair"}, photo("orange").getvalue())]
     ))
@@ -60,9 +66,9 @@ def test_room_uploads_reconstruct_and_composite_before_flux(
     assert len(views) == 3
     assert views[0].getpixel((0, 0)) == (255, 0, 0)
     assert reconstruction.call_args.kwargs["camera_height_m"] == pytest.approx(1.70 * .73)
-    compose.assert_called_once_with(views[0], placements, geometry)
+    compose.assert_not_called()
     references = flux.generate.call_args.kwargs["references"]
-    assert references[0] is composite_image
+    assert references[0].getpixel((0, 0)) == (127, 0, 128)
     assert references[1].getpixel((0, 0)) == (255, 165, 0)
     catalogue_refs = routes.build_prompt.call_args.args[1]
     assert catalogue_refs[0].image_index == 2
@@ -81,7 +87,7 @@ def test_original_products_precede_uploaded_refs_and_quote_matches(app, client, 
     flux.generate.return_value = composite
     monkeypatch.setattr(app.extensions["verifier"], "verify", lambda token: {})
     monkeypatch.setattr(routes, "_client", lambda: account)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     products = [({"id": 67, "name": "armchair"}, photo("red").getvalue()),
                 ({"id": 74, "name": "sofa"}, photo("green").getvalue())]
     monkeypatch.setattr(routes, "_composite", lambda *args: (
@@ -127,7 +133,7 @@ def test_both_endpoints_use_person_height_for_reconstruction(
     flux.generate.return_value = image
     monkeypatch.setattr(app.extensions["verifier"], "verify", lambda token: {})
     monkeypatch.setattr(routes, "_client", lambda: account)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     monkeypatch.setattr(routes, "_images", lambda: SimpleNamespace(fetch=lambda *args: []))
     monkeypatch.setattr(routes, "solve_scene", reconstruction)
     monkeypatch.setattr(routes, "_catalogue_placements", lambda *args: [])
@@ -157,7 +163,7 @@ def test_bad_person_height_rejected_before_external_work(app, client, monkeypatc
     monkeypatch.setattr(routes, "_client", lambda: account)
     monkeypatch.setattr(routes, "_images", lambda: images)
     monkeypatch.setattr(routes, "solve_scene", reconstruction)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     response = client.post(endpoint, headers={"Authorization": "Bearer test"},
                            data={"prompt": "furnish", "image_ids": "1", **fields})
     assert response.status_code == 400
@@ -178,7 +184,7 @@ def test_failed_multi_view_reconstruction_retries_with_main_photo(app, client, m
     flux.generate.return_value = image
     monkeypatch.setattr(app.extensions["verifier"], "verify", lambda token: {})
     monkeypatch.setattr(routes, "_client", lambda: account)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     monkeypatch.setattr(routes, "_images", lambda: SimpleNamespace(fetch=lambda *args: []))
     monkeypatch.setattr(routes, "solve_scene", reconstruction)
     monkeypatch.setattr(routes, "_catalogue_placements", lambda *args: [])

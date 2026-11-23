@@ -196,7 +196,17 @@ TOKEN=$(curl -s -b cookies.txt http://localhost:8080/api/token | jq -r .accessTo
 curl -H "Authorization: Bearer $TOKEN" http://localhost:5000/api/tokens/balance
 ```
 
-## Generating with FLUX.2
+## Image generation provider
+
+Set `OPENAI_API_KEY` in the backend environment. The default strategy uses OpenAI
+image edits with `gpt-image-2.6-sunburst`. The gridded room is the first image,
+followed by the catalogue products and any style references. Override the model
+with `OPENAI_IMAGE_MODEL`. Restart the backend and its workers after changing providers.
+
+To use Black Forest Labs, set `IMAGE_GENERATION_PROVIDER=flux` and `FLUX_API_KEY`.
+The optional `seed` and `safety_tolerance` parameters apply to FLUX.
+
+### Generating with FLUX.2
 
 [app/flux.py](app/flux.py) calls the hosted Black Forest Labs API — no GPU here,
 billed per image. Put a key from [dashboard.bfl.ai](https://dashboard.bfl.ai) in

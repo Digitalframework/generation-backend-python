@@ -12,6 +12,9 @@ than handed to the caller.
 Requests are still serialised behind a lock here only insofar as each call
 blocks its own worker; there is no GPU to contend for, so concurrent requests
 are fine.
+
+This is the `flux` strategy of app/image_generation.py; the shared interface,
+errors and provider selection live there.
 """
 
 import base64
@@ -22,7 +25,13 @@ import time
 import requests
 from PIL import Image
 
-from .errors import AppError, UpstreamError
+from .errors import UpstreamError
+from .image_generation import (
+    ContentModerated,
+    GenerationTimeout,
+    ImageGenerationStrategy,
+    ModelUnavailable,
+)
 
 log = logging.getLogger(__name__)
 
@@ -33,56 +42,24 @@ MAX_REFERENCES = 8
 PENDING_STATUSES = {"Pending", "Queued", "Processing", "Request Accepted"}
 
 
-class ModelUnavailable(AppError):
-    """Generation was asked for but the API is not configured."""
+class FluxImageStrategy(ImageGenerationStrategy):
+    """The `flux` provider: submit, poll to completion, download."""
 
-    status = 503
-    code = "model_unavailable"
-
-
-class ContentModerated(AppError):
-    """The prompt or a reference image was refused by the API's filter."""
-
-    status = 422
-    code = "content_moderated"
-
-
-class GenerationTimeout(AppError):
-    status = 504
-    code = "generation_timeout"
-
-
-class FluxClient:
-    def __init__(self, config):
-        self.config = config
-        self.session = requests.Session()
+    name = "flux"
+    label = "FLUX"
+    max_references = MAX_REFERENCES
+    supported_options = frozenset({"seed", "safety_tolerance"})
+    unconfigured_message = (
+        "FLUX_API_KEY is not set, so generation is unavailable. "
+        "Get a key from https://dashboard.bfl.ai and put it in .env"
+    )
 
     @property
     def configured(self):
         return bool(self.config.FLUX_API_KEY)
 
-    def generate(
-        self,
-        prompt,
-        references=(),
-        seed=None,
-        aspect_ratio=None,
-        output_format=None,
-        safety_tolerance=None,
-    ):
-        """Submit, poll to completion, and return the image."""
-        if not self.configured:
-            raise ModelUnavailable(
-                "FLUX_API_KEY is not set, so generation is unavailable. "
-                "Get a key from https://dashboard.bfl.ai and put it in .env"
-            )
-        if len(references) > MAX_REFERENCES:
-            raise AppError(
-                f"at most {MAX_REFERENCES} reference images via the API, got {len(references)}",
-                status=400,
-                code="bad_request",
-            )
-
+    def _generate(self, prompt, references, *, seed, aspect_ratio, output_format,
+                  safety_tolerance):
         payload = {"prompt": prompt}
         # input_image, then input_image_2 .. input_image_8 — the API numbers them
         # rather than taking an array.
@@ -192,13 +169,7 @@ class FluxClient:
             raise UpstreamError(f"Could not download the generated image: {exc}") from exc
         if not resp.ok:
             raise UpstreamError(f"Downloading the generated image returned {resp.status_code}")
-
-        try:
-            image = Image.open(io.BytesIO(resp.content))
-            image.load()
-        except Exception as exc:  # noqa: BLE001 - whatever it is, it is not an image
-            raise UpstreamError(f"FLUX returned something that is not an image: {exc}") from exc
-        return image
+        return self._decode(resp.content)
 
 
 def encode_reference(image, max_edge):

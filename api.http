@@ -97,3 +97,24 @@ Authorization: Bearer {{token}}
 ### job image — the generated PNG, once the job is done
 GET {{host}}/api/jobs/{{generate.response.body.jobId}}/image
 Authorization: Bearer {{token}}
+
+
+### segment_selection — SAM 2.1 outline of the object inside a box (normalised 0..1)
+POST {{host}}/api/segment_selection
+Authorization: Bearer {{token}}
+Content-Type: multipart/form-data; boundary=----boundary
+
+------boundary
+Content-Disposition: form-data; name="photo_id"
+
+room-1
+------boundary
+Content-Disposition: form-data; name="box"
+
+[0.30, 0.40, 0.70, 0.90]
+------boundary
+Content-Disposition: form-data; name="image"; filename="room1.png"
+Content-Type: image/png
+
+< ./assets/room1.png
+------boundary--

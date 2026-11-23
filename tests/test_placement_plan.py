@@ -104,7 +104,7 @@ def test_plan_endpoint_returns_transforms_without_flux_or_billing(app, client, m
     monkeypatch.setattr(routes, "_composite", lambda *args: (result, geometry, ["room1.png"], []))
     account, flux = Mock(), Mock()
     monkeypatch.setattr(routes, "_client", lambda: account)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     scene = io.BytesIO()
     Image.new("RGB", (32, 24), "white").save(scene, format="PNG")
     scene.seek(0)
@@ -123,7 +123,7 @@ def test_conflict_stops_generation_before_flux_and_debit(app, client, monkeypatc
     account.get_balance.return_value = 100
     monkeypatch.setattr(app.extensions["verifier"], "verify", lambda token: {})
     monkeypatch.setattr(routes, "_client", lambda: account)
-    monkeypatch.setattr(routes, "_flux", lambda: flux)
+    monkeypatch.setattr(routes, "_image_generator", lambda: flux)
     monkeypatch.setattr(routes, "_images", lambda: SimpleNamespace(fetch=lambda *args: []))
     monkeypatch.setattr(routes, "solve_scene", lambda *args, **kwargs: room())
     def conflict(*args):

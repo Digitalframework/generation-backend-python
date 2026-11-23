@@ -2,7 +2,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 load_dotenv()
 
@@ -74,7 +74,22 @@ class Config:
     # compositing is bypassed. Set 0 to run the API without local ML inference.
     ROOM_GEOMETRY_ENABLED = os.getenv("ROOM_GEOMETRY_ENABLED", "1").lower() in ("1", "true", "yes")
     PERSON_HEIGHT_M = _float("PERSON_HEIGHT_M", 1.75)
+
+    # SAM 2.1 for POST /api/segment_selection (app/sam_selection.py). Same GPU
+    # selection as VGGT: ROCm and CUDA both appear as `cuda`. SAM_DEVICE forces
+    # one ("cpu", "cuda:1"); empty picks the GPU when there is one.
+    SAM_MODEL = os.getenv("SAM_MODEL", "facebook/sam2.1-hiera-large")
+    SAM_DEVICE = os.getenv("SAM_DEVICE") or None
+    # Photo embeddings kept in memory (~20 MB each on the large model).
+    SAM_EMBEDDING_CACHE = _int("SAM_EMBEDDING_CACHE", 8)
     CHEST_HEIGHT_RATIO = _float("CHEST_HEIGHT_RATIO", 0.73)
+
+    IMAGE_GENERATION_PROVIDER = os.getenv("IMAGE_GENERATION_PROVIDER", "openai").strip().lower()
+    # A project-specific key takes precedence over a machine-wide OpenAI key.
+    OPENAI_API_KEY = (dotenv_values(Path(__file__).with_name(".env")).get("OPENAI_API_KEY")
+                      or os.getenv("OPENAI_API_KEY"))
+    OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2.6-sunburst")
+    OPENAI_IMAGE_TIMEOUT = _int("OPENAI_IMAGE_TIMEOUT", 240)
 
     # --- FLUX.2, hosted at Black Forest Labs ---------------------------------
     # Key from https://dashboard.bfl.ai. Without it /api/generate answers 503.

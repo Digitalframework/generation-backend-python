@@ -18,7 +18,7 @@ The two combine: --image references come first, paired ones after, which is
 the order FLUX sees them as `image 1`, `image 2` and so on.
 
 The work is the same submit/poll/download the service already does, so this
-reuses `app.flux.FluxClient` rather than re-implementing it - the API key,
+reuses `app.flux.FluxImageStrategy` rather than re-implementing it - the API key,
 endpoint and timeouts all come from the usual .env via `config.Config`.
 
 Runs are resumable: a prompt whose output already exists is skipped unless
@@ -50,10 +50,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.errors import AppError, UpstreamError  # noqa: E402
-from app.flux import (  # noqa: E402
-    MAX_REFERENCES,
+from app.flux import MAX_REFERENCES, FluxImageStrategy  # noqa: E402
+from app.image_generation import (  # noqa: E402
     ContentModerated,
-    FluxClient,
     GenerationTimeout,
     ModelUnavailable,
 )
@@ -229,7 +228,7 @@ def client_for(config):
     """One client - and so one requests.Session - per worker thread."""
     client = getattr(_local, "client", None)
     if client is None:
-        client = _local.client = FluxClient(config)
+        client = _local.client = FluxImageStrategy(config)
     return client
 
 
@@ -423,7 +422,7 @@ def main(argv=None):
     # Fail before any work - but a fully finished run has nothing to submit, so
     # resuming one does not need a key.
     pending = [j for j in jobs if args.overwrite or not j.out_path.exists()]
-    if pending and not FluxClient(config).configured:
+    if pending and not FluxImageStrategy(config).configured:
         raise SystemExit(
             "FLUX_API_KEY is not set. Get a key from https://dashboard.bfl.ai "
             "and put it in .env"
