@@ -35,6 +35,12 @@ real measurement fixes it, and `camera_height_m` is the same number the old
 code already took — the camera's height above the floor — so the caller-facing
 contract does not change. `metres_per_unit = camera_height_m / d`.
 
+With `metric_scale=True` the camera height is measured instead of assumed:
+Apple Depth Pro gives metric depth for the main photo, its ratio to VGGT's
+depth is metres per unit, and the camera height is the floor distance times
+that (see depth_pro_scale.py). The given `camera_height_m` stays the fallback
+when Depth Pro is not installed or its answer is implausible.
+
 Install
 -------
 Windows AMD (RX 9070 / RX 9070 XT): Python 3.12 and a compatible AMD driver:
@@ -52,6 +58,7 @@ same room photo pay for it once.
 """
 
 import hashlib
+import logging
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -63,6 +70,8 @@ from PIL import Image
 from .room_dimensions import estimate_room_dimensions
 from .placement_plan import fit_walls
 
+log = logging.getLogger(__name__)
+
 DEFAULT_MODEL = "facebook/VGGT-1B"
 
 # VGGT was trained at 518px on the long side, in patches of 14. Feeding it a
@@ -73,6 +82,9 @@ PATCH = 14
 
 # `depth_conf` is a log-space confidence; ~1.0 is VGGT's own "trust this" line.
 MIN_CONFIDENCE = 1.5
+
+# A Depth Pro camera height outside this is a failed estimate, not a photo.
+PLAUSIBLE_CAMERA_HEIGHT_M = (0.5, 2.5)
 
 # Plane inlier band, as a fraction of the camera's height above the floor.
 # Relative, because at this point the scene has no metric scale yet.
@@ -501,6 +513,9 @@ class SceneGeometry:
     height_map_m: np.ndarray = field(default=None, repr=False)
 
     room_features: list = field(default_factory=list)
+    # Where `camera_height_m` came from: "camera_height" (assumed from the
+    # user's height) or "depth_pro" (measured, see depth_pro_scale.py).
+    scale_source: str = "camera_height"
 
     def __post_init__(self):
         self._K_inv = np.linalg.inv(self.K)
@@ -648,7 +663,35 @@ def _cache_key(scenes, model_id):
     return f"{model_id}:{'+'.join(parts)}:{digest.hexdigest()}"
 
 
-def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, verbose=False):
+def _depth_pro_camera_height(scene, depth, conf, distance, device):
+    """Camera height in metres from Depth Pro, or None with the reason logged."""
+    from . import depth_pro_scale
+
+    try:
+        metric = depth_pro_scale.metric_depth(scene, device)
+    except ImportError as exc:
+        log.warning("Depth Pro unavailable (%s); keeping the assumed camera height. "
+                    "Install with: pip install \"transformers>=4.50\"", exc)
+        return None
+    except Exception as exc:  # noqa: BLE001 - a scale aid must never fail a generation
+        log.warning("Depth Pro failed (%s); keeping the assumed camera height", exc)
+        return None
+
+    per_unit = depth_pro_scale.metres_per_unit(depth, conf, metric, MIN_CONFIDENCE)
+    if per_unit is None:
+        log.warning("too little depth both models trust; keeping the assumed camera height")
+        return None
+    height = abs(float(distance)) * per_unit
+    low, high = PLAUSIBLE_CAMERA_HEIGHT_M
+    if not low <= height <= high:
+        log.warning("Depth Pro camera height %.2f m is implausible; keeping the assumed one",
+                    height)
+        return None
+    return height
+
+
+def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, verbose=False,
+                metric_scale=False):
     """Solve a room photograph into a `SceneGeometry`.
 
     `scene` is a PIL image, a path, or a list of either: several views of the
@@ -657,6 +700,9 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
 
     `camera_height_m` is the only measurement left: it scales VGGT's unit-less
     reconstruction to metres, and lowering it makes every object larger.
+
+    `metric_scale=True` measures the camera height with Depth Pro instead and
+    uses `camera_height_m` only as the fallback. Room shape is VGGT's either way.
     """
     scenes = scene if isinstance(scene, (list, tuple)) else [scene]
     if not scenes:
@@ -667,7 +713,8 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
         raise ValueError("camera_height_m must be finite and positive")
 
     # Room dimensions are metric, unlike the cached floor's model units.
-    key = (_cache_key(scenes, model), float(camera_height_m))
+    # A measured scale does not depend on the assumed height, so it is not keyed on it.
+    key = (_cache_key(scenes, model), "depth_pro" if metric_scale else float(camera_height_m))
     with _SOLVED_LOCK:
         solved = _SOLVED.get(key)
         if solved is not None:
@@ -680,6 +727,13 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
         )
         points = _camera_points(depth, K, sx, sy)
         normal, distance = _fit_floor(points, conf)
+        scale_source = "camera_height"
+        if metric_scale:
+            measured = _depth_pro_camera_height(scene, depth, conf, distance, device)
+            if measured is not None:
+                log.info("camera height %.2f m from Depth Pro (assumed %.2f m)",
+                         measured, camera_height_m)
+                camera_height_m, scale_source = measured, "depth_pro"
         dimensions = estimate_room_dimensions(
             all_points, all_conf, normal, distance, camera_height_m,
             min_confidence=MIN_CONFIDENCE,
@@ -702,7 +756,8 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
         on_plane &= conf > MIN_CONFIDENCE
         height_map = height_above * camera_height_m / abs(distance)
         height_map = np.where(conf > MIN_CONFIDENCE, height_map, np.nan)
-        solved = (K, normal, distance, floor_v, dimensions, walls, on_plane, height_map)
+        solved = (K, normal, distance, floor_v, dimensions, walls, on_plane, height_map,
+                  float(camera_height_m), scale_source)
         with _SOLVED_LOCK:
             _SOLVED[key] = solved
             while len(_SOLVED) > _SOLVED_MAX:
@@ -714,7 +769,8 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
                 f"({rows_small} depth rows)"
             )
 
-    K, normal, distance, floor_v, dimensions, walls, on_plane, height_map = solved
+    (K, normal, distance, floor_v, dimensions, walls, on_plane, height_map,
+     camera_height_m, scale_source) = solved
     geometry = SceneGeometry(
         K=K,
         normal=normal,
@@ -727,6 +783,7 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
         walls=walls,
         floor_mask=on_plane,
         height_map_m=height_map,
+        scale_source=scale_source,
     )
     if verbose:
         print(

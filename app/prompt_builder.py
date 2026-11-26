@@ -32,6 +32,51 @@ WHAT THIS MODULE DOES NOT DO
 import re
 from dataclasses import dataclass, field
 
+EMPTY_ROOM_PROMPT = (
+    "Create a photograph of this same room completely empty and clean. Remove all movable "
+    "furniture, freestanding objects and loose clutter. Keep the original walls, windows, "
+    "doors, sockets, installed lamps, ceiling and flooring exactly as photographed. Preserve "
+    "the camera position and framing. Reconstruct only areas exposed by removal, matching "
+    "the surrounding textures, perspective and lighting. Keep all original openings and "
+    "introduce no new windows, openings, furniture or decorations."
+)
+
+
+REDESIGN_CLEANUP = (
+    "# PREPARE THE ROOM FOR REDESIGN\n"
+    "Inspect the photographed room in image 1 before placing the catalogue products. "
+    "If it is already empty and clean, proceed directly to furnishing it. "
+    "If it is partially furnished (even a single existing sofa), fully furnished, or cluttered, "
+    "first clear all existing movable furniture, freestanding objects and loose clutter to "
+    "create an empty, clean room. Reconstruct only the surfaces those items concealed, "
+    "continuing the original materials, floor grain, lighting, shadows and perspective. "
+    "Preserve the walls, ceiling, flooring, windows, doors, sockets and installed lamps "
+    "exactly as photographed. Keep every original opening and create no new ones. "
+    "The grid, outlines and labels indicate planned placements. After preparing the room, "
+    "place every selected catalogue product from its reference at its marked position "
+    "and render the final furnished room."
+)
+
+
+ROOM_CLEANUP = (
+    "# ROOM CLEANUP\n"
+    "Clean and declutter the original room before placing the catalogue products.\n"
+    "Remove all small, loose, nonessential objects, including miscellaneous belongings, "
+    "scattered items, papers, packaging, bags, clothing, and visible cable clutter. Clear "
+    "clutter from floors, tables, desks, sofas, chairs, shelves, and other surfaces.\n"
+    "Preserve all existing large furniture, functional equipment, appliances, permanent "
+    "fixtures, and architectural elements unless explicitly marked for replacement or "
+    "removal. Do not move, resize, replace, or redesign anything that is meant to remain.\n"
+    "Keep essential functional objects and equipment intact. Remove only loose clutter, "
+    "not the furniture or equipment supporting it.\n"
+    "Naturally reconstruct any surfaces exposed by removed objects, matching the original "
+    "materials, textures, colours, grain direction, lighting, and shadows.\n"
+    "The cleanup must not alter the specified catalogue furniture placements, dimensions, "
+    "orientations, or fixed positions.\n"
+    "The finished room should look professionally cleaned, tidy, and clutter-free while "
+    "remaining exactly the same room."
+)
+
 # Standing directives sent with every request: what only the model decides -
 # light, contact with the floor, and that each product stays itself. Every
 # sentence describes the wanted result; FLUX.2 has no negative prompt.

@@ -75,12 +75,12 @@ from flask import Blueprint, current_app, g, jsonify, request, send_file
 
 from .auth import require_auth
 from .composite import CompositeResult, Placement, compose, load_cutout, placement_records
-from .floor_grid import mark_footprint, recover_corner_geometry, render_grid
+from .floor_grid import mark_footprint, mark_selection, recover_corner_geometry, render_grid
 from .errors import AppError, InsufficientTokens
 from .flux import MAX_REFERENCES
 from .job_store import QUEUED, public_view
 from .logctx import job_context, stage
-from .prompt_builder import (build_prompt, catalogue_layout_spec, intro_block, reference_from_catalogue,
+from .prompt_builder import (EMPTY_ROOM_PROMPT, REDESIGN_CLEANUP, ROOM_CLEANUP, build_prompt, catalogue_layout_spec, intro_block, reference_from_catalogue,
                              resolve_type)
 from .storage import png_bytes
 
@@ -338,6 +338,7 @@ def _catalogue_placements(fetched, specs, geometry, edits=(), load_images=True):
                            "catalogue", status=422, code="reference_unreadable")
         item = replace(placements[index])  # shares the cutout, own position
         _place_at(item, edit["position"], geometry)
+        item.selection = _selection(edit)
         positioned.append(item)
 
     used = {index_of.get(str(edit["image_id"])) for edit in edits}
@@ -352,8 +353,59 @@ def _catalogue_placements(fetched, specs, geometry, edits=(), load_images=True):
                     issue["index"] = planned[issue["index"]]
             raise
     elif positioned:
-        check_fixed_placements(positioned, geometry)
+        try:
+            check_fixed_placements(positioned, geometry)
+        except PlacementConflict as exc:
+            # The user's selection decides where a replacement goes; VGGT's
+            # reading of the room must not overrule it.
+            if not all(getattr(item, "selection", None) for item in positioned):
+                raise
+            log.warning("ignoring placement conflict for selected positions: %s", exc.issues)
     return [placements[i] for i in planned] + positioned
+
+
+def _selection(edit):
+    """Where the user's SAM selection puts a replacement, in normalised image terms.
+
+    "Einzelne Möbel austauschen": the piece goes where the user selected, not
+    where VGGT's floor and scale would put it. `remove` holds the SAM outline of
+    what is replaced, at its original spot. `position` is that outline's bottom
+    centre plus however far the user dragged it (designer-page), so the drag is
+    recovered here without the frontend sending anything new.
+
+    Returns `{"centre", "box", "outlines"}` already shifted by the drag, or None
+    for an edit without an outline (then VGGT places it as before).
+    """
+    outlines = [np.asarray(poly, dtype=float) for poly in edit.get("remove") or ()
+                if len(poly) >= 3]
+    if not outlines:
+        return None
+    points = np.concatenate(outlines)
+    (x0, y0), (x1, y1) = points.min(0), points.max(0)
+    offset = np.asarray(edit["position"], dtype=float) - ((x0 + x1) / 2, y1)
+
+    # Area-weighted centroid of every outline (shoelace); a sliver or a
+    # self-crossing outline with no area falls back to the box centre.
+    area, weighted = 0.0, np.zeros(2)
+    for poly in outlines:
+        x, y = poly[:, 0], poly[:, 1]
+        cross = x * np.roll(y, -1) - np.roll(x, -1) * y
+        a = cross.sum() / 2
+        if abs(a) > 1e-9:
+            area += a
+            weighted += a * np.array([((x + np.roll(x, -1)) * cross).sum(),
+                                      ((y + np.roll(y, -1)) * cross).sum()]) / (6 * a)
+    centre = weighted / area if abs(area) > 1e-9 else np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+
+    def clip(v):
+        return np.clip(v, 0.0, 1.0)
+
+    return {
+        "centre": clip(centre + offset).tolist(),
+        "box": [float(clip(x0 + offset[0])), float(clip(y0 + offset[1])),
+                float(clip(x1 + offset[0])), float(clip(y1 + offset[1]))],
+        "outlines": [clip(poly + offset).tolist() for poly in outlines],
+    }
 
 
 def _place_at(item, position, geometry):
@@ -532,7 +584,9 @@ def _composite(ids, specs, scenes, names, camera_height, token, edits=None, guid
     with stage(log, "catalogue fetch", ids=ids):
         fetched = _images().fetch(token, ids)
     try:
-        geometry = _reconstruct(scenes, camera_height)
+        # Furniture swap ("Einzelne Möbel austauschen") sends edits; only there is
+        # the scale measured with Depth Pro. A full redesign keeps VGGT alone.
+        geometry = _reconstruct(scenes, camera_height, metric_scale=bool(edits))
     except ValueError as exc:
         raise AppError(
             f"the room could not be reconstructed: {exc}",
@@ -574,6 +628,12 @@ def _composite(ids, specs, scenes, names, camera_height, token, edits=None, guid
                                          placement_plan=placement_records(placements))
                 for entry in result.placement_plan:
                     item = placements[entry["index"]]
+                    selection = getattr(item, "selection", None)
+                    if selection:
+                        # Furniture swap: the user's selection is the position.
+                        entry["selection"] = selection
+                        mark_selection(canvas, selection, item.kind or item.label)
+                        continue
                     points = item.footprint if item.footprint is not None else [item.base_m]
                     if not item.mount_height_m:
                         mark_footprint(canvas, geometry, item)
@@ -598,26 +658,29 @@ def _composite(ids, specs, scenes, names, camera_height, token, edits=None, guid
     return result, geometry, names, fetched
 
 
-def _reconstruct(scenes, camera_height):
+def _reconstruct(scenes, camera_height, metric_scale=False):
     """VGGT over every view; if that finds no floor, over the main photo alone.
 
     Extra views usually sharpen the reconstruction, but views of the far side of
     the room share little with the main photo, and VGGT then reports too little
     confident floor depth in frame 0 to fit a plane. Only frame 0's geometry is
     used, so the main photo by itself is a valid answer rather than a failure.
+
+    `metric_scale` measures the camera height with Depth Pro (furniture swap
+    only); `camera_height` is then just the fallback. DEPTH_PRO_SCALE=0 turns it off.
     """
+    metric_scale = metric_scale and getattr(_config(), "DEPTH_PRO_SCALE", True)
+    label = "room reconstruction (VGGT + Depth Pro)" if metric_scale else "room reconstruction (VGGT)"
     try:
-        with stage(log, "room reconstruction (VGGT)", views=len(scenes),
-                   camera_height_m=round(camera_height, 3)):
-            return solve_scene(scenes, camera_height_m=camera_height)
+        with stage(log, label, views=len(scenes), camera_height_m=round(camera_height, 3)):
+            return solve_scene(scenes, camera_height_m=camera_height, metric_scale=metric_scale)
     except ValueError as exc:
         if len(scenes) < 2:
             raise
         log.warning("reconstruction from %d views failed (%s); retrying with the "
                     "main photo only", len(scenes), exc)
-    with stage(log, "room reconstruction (VGGT), main photo only",
-               camera_height_m=round(camera_height, 3)):
-        return solve_scene(scenes[:1], camera_height_m=camera_height)
+    with stage(log, f"{label}, main photo only", camera_height_m=round(camera_height, 3)):
+        return solve_scene(scenes[:1], camera_height_m=camera_height, metric_scale=metric_scale)
 
 
 def _room_features():
@@ -737,18 +800,27 @@ def generate():
     )
 
     prompt = (request.form.get("prompt") or "").strip()
-    if not prompt:
+    design_mode = request.form.get("design_mode")
+    cleanup = design_mode == "cleanup"
+    if cleanup:
+        context = request.form.get("cleanup_context")
+        if context not in (None, "redesign", "furniture"):
+            raise _bad("cleanup_context must be redesign or furniture")
+        prompt = ROOM_CLEANUP if context == "furniture" else EMPTY_ROOM_PROMPT
+    elif not prompt:
         raise _bad("`prompt` is required")
 
-    ids = _image_ids()
+    ids = [] if cleanup else _image_ids()
 
-    camera_height = _user_camera_height()  # validate before account lookups
+    camera_height = None if cleanup else _user_camera_height()  # validate before account lookups
 
-    specs = _placement_specs(ids)
-    edits = _edits(ids)
+    specs = [] if cleanup else _placement_specs(ids)
+    edits = [] if cleanup else _edits(ids)
 
-    features = _room_features()
-    uploads = request.files.getlist("references")
+    if design_mode not in (None, "redesign", "furniture", "cleanup"):
+        raise _bad("design_mode must be redesign, furniture or cleanup")
+    features = [] if cleanup else _room_features()
+    uploads = [] if cleanup else request.files.getlist("references")
     # Image 1 guides layout; original catalogue photos preserve product identity.
     reference_count = 1 + len(ids) + len(uploads)
     if reference_count > MAX_REFERENCES:
@@ -808,6 +880,7 @@ def generate():
         "placements": specs,
         "edits": edits,
         "room_features": features,
+        "design_mode": design_mode,
         "camera_height_m": camera_height,
         "scene_names": scene_names,
         "aspect_ratio": aspect_ratio,
@@ -856,6 +929,15 @@ def run_generation(params, scenes, uploads, token):
     counts the job record reports. The token debit is the caller's job
     (app/job_runner.py), so a retry can redo it without regenerating.
     """
+    if params.get("design_mode") == "cleanup":
+        room = scenes[0]
+        image = _image_generator().generate(
+            params["prompt"], references=[room],
+            aspect_ratio=params["aspect_ratio"] or _aspect_ratio_for(room),
+            output_format=params["output_format"], seed=params["seed"],
+            safety_tolerance=params["safety_tolerance"])
+        return {"image": image, "references_used": 1, "catalogue_images": 0}
+
     ids, specs = params["image_ids"], params["placements"]
     edits = params.get("edits") or []  # jobs queued before edits existed have none
 
@@ -896,6 +978,11 @@ def run_generation(params, scenes, uploads, token):
             "continuing naturally from their surroundings; the catalogue products stand "
             "at their planned positions."
         )
+        if params.get("design_mode") != "redesign":
+            sections.append(ROOM_CLEANUP)
+
+    if params.get("design_mode") == "redesign":
+        sections.append(REDESIGN_CLEANUP)
 
     fixed = _fixed_positions_prompt(composited.placement_plan, geometry, fetched, ids)
     if fixed:
@@ -1069,6 +1156,26 @@ def _fixed_positions_prompt(plan, geometry, fetched, ids):
     width, height = geometry.size
     lines = []
     for entry in hand_placed:
+        label = entry.get("label") or "piece"
+        image_index = next((index for key, (_name, index) in names.items()
+                            if f"(id {key})" in label), None)
+        source = f" (image {image_index})" if image_index else ""
+
+        selection = entry.get("selection")
+        if selection:
+            # Furniture swap: the centre of the user's SAM selection, not VGGT.
+            cx, cy = selection["centre"]
+            x0, y0, x1, y1 = selection["box"]
+            lines.append(
+                f"* {label}{source}: centred at {cx:.0%} from the left and {cy:.0%} from "
+                f"the top ({_where(cx, cy)}), the centre of the area the user selected, "
+                f"outlined and labelled in image 1 ({x0:.0%} to {x1:.0%} across, "
+                f"{y0:.0%} to {y1:.0%} down). It takes the place of what stood there: "
+                "on the same floor spot, against the same wall if that stood against one, "
+                "at its own stated size, not stretched to fill the outline."
+            )
+            continue
+
         try:
             quad, _ppm = geometry.object_quad(
                 None, entry["width_m"], entry["height_m"],
@@ -1079,10 +1186,6 @@ def _fixed_positions_prompt(plan, geometry, fetched, ids):
         x0, y0 = quad[:, 0].min() / width, quad[:, 1].min() / height
         x1, y1 = quad[:, 0].max() / width, quad[:, 1].max() / height
         foot_x, foot_y = (x0 + x1) / 2, y1
-        label = entry.get("label") or "piece"
-        image_index = next((index for key, (_name, index) in names.items()
-                            if f"(id {key})" in label), None)
-        source = f" (image {image_index})" if image_index else ""
         anchor = entry.get("grid_area")
         grid_note = f" Its floor footprint lies within {anchor}." if anchor else ""
         lines.append(
@@ -1096,9 +1199,8 @@ def _fixed_positions_prompt(plan, geometry, fetched, ids):
     return (
         "# FIXED POSITIONS — HIGHEST PRIORITY\n"
         "The user selected these positions by hand. Place each piece at the specified "
-        "spot and size. Each one stays exactly there, at the same place and size in "
-        "the frame, even where another spot would look more natural. These positions "
-        "take priority over the layout below.\n"
+        "spot. Each one stays exactly there, even where another spot would look more "
+        "natural. These positions take priority over the layout below.\n"
         + "\n".join(lines) + "\n\n"
     )
 

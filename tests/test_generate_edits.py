@@ -170,13 +170,20 @@ def test_edits_reach_the_composite_and_the_prompt(client, wired):
     assert response.status_code == 202
     assert response.json["status"] == "done"
     assert wired.composite.call_args.args[6] == edits
-    assert "# REPLACED FURNITURE" in wired.flux.generate.call_args.args[0]
+    prompt = wired.flux.generate.call_args.args[0]
+    assert "# REPLACED FURNITURE" in prompt
+    # Cleanup comes straight after the replaced-furniture note.
+    assert prompt.index("# REPLACED FURNITURE") < prompt.index("# ROOM CLEANUP")
+    if "# FIXED POSITIONS" in prompt:
+        assert prompt.index("# ROOM CLEANUP") < prompt.index("# FIXED POSITIONS")
 
 
 def test_without_edits_nothing_is_erased(client, wired):
     assert generate(client).status_code == 202
     assert wired.composite.call_args.args[6] == []
     assert "# REPLACED FURNITURE" not in wired.flux.generate.call_args.args[0]
+    # A full redesign sends no edits and keeps its old prompt: no cleanup.
+    assert "# ROOM CLEANUP" not in wired.flux.generate.call_args.args[0]
 
 
 @pytest.mark.parametrize("edits", [
@@ -229,3 +236,80 @@ def test_wall_planned_pieces_are_not_fixed():
              "right_axis": [1, 0, 0], "width_m": 0.3, "height_m": 1.5}]
     assert routes._fixed_positions_prompt(plan, real_geometry(), [], [2]) == ""
     assert routes._fixed_positions_prompt(plan, None, [], [2]) == ""
+
+
+@pytest.mark.parametrize("mode,expected", [("redesign", True), ("furniture", False)])
+def test_full_redesign_cleanup_is_mode_specific(client, wired, mode, expected):
+    response = generate(client, design_mode=mode)
+    assert response.json["status"] == "done"
+    prompt = wired.flux.generate.call_args.args[0]
+    assert ("# PREPARE THE ROOM FOR REDESIGN" in prompt) == expected
+
+
+def test_cleanup_uses_only_original_photo_and_skips_reconstruction(client, wired):
+    response = client.post("/api/generate", headers={"Authorization": "Bearer test"},
+                           data={"design_mode": "cleanup", "rooms": (photo("red"), "main.png")})
+    assert response.json["status"] == "done"
+    wired.composite.assert_not_called()
+    wired.flux.generate.assert_called_once()
+    prompt, = wired.flux.generate.call_args.args
+    refs = wired.flux.generate.call_args.kwargs["references"]
+    assert prompt == routes.EMPTY_ROOM_PROMPT
+    assert len(refs) == 1 and refs[0].getpixel((0, 0)) == (255, 0, 0)
+    assert response.json["referencesUsed"] == 1
+
+
+def test_cleanup_in_furniture_mode_uses_declutter_prompt(client, wired):
+    response = generate(client, design_mode="cleanup", cleanup_context="furniture")
+    assert response.json["status"] == "done"
+    wired.composite.assert_not_called()
+    assert wired.flux.generate.call_args.args == (routes.ROOM_CLEANUP,)
+
+
+# --------------------------------------------------------------------------- #
+# furniture swap: the SAM selection is the position
+# --------------------------------------------------------------------------- #
+def test_selection_centre_is_the_outline_centroid():
+    # Bottom centre of SQUARE is (0.5, 0.75): not moved.
+    selection = routes._selection({"position": [0.5, 0.75], "remove": [SQUARE]})
+    assert selection["centre"] == pytest.approx([0.5, 0.5])
+    assert selection["box"] == pytest.approx([0.25, 0.25, 0.75, 0.75])
+
+
+def test_selection_follows_the_drag():
+    # Dragged 0.1 right and 0.05 down from the outline's bottom centre.
+    selection = routes._selection({"position": [0.6, 0.8], "remove": [SQUARE]})
+    assert selection["centre"] == pytest.approx([0.6, 0.55])
+    assert selection["outlines"][0][0] == pytest.approx([0.35, 0.3])
+
+
+def test_selection_centroid_weights_by_area():
+    # An L-shape: big block on the left, thin arm to the right.
+    ell = [[0.1, 0.1], [0.3, 0.1], [0.3, 0.4], [0.6, 0.4], [0.6, 0.5], [0.1, 0.5]]
+    centre = routes._selection({"position": [0.35, 0.5], "remove": [ell]})["centre"]
+    assert centre[0] < 0.35  # pulled towards the big block, not the box centre
+
+
+def test_edit_without_outline_has_no_selection():
+    assert routes._selection({"position": [0.5, 0.5], "remove": []}) is None
+
+
+def test_selected_positions_are_stated_from_the_selection():
+    selection = routes._selection({"position": [0.5, 0.75], "remove": [SQUARE]})
+    plan = [{"label": "Sessel (id 67)", "wall_id": None, "base_m": [0, 1, 3],
+             "right_axis": [1, 0, 0], "width_m": 0.8, "height_m": 1.0,
+             "selection": selection}]
+    fetched = [({"id": 67, "name": "Sessel"}, b"")]
+    text = routes._fixed_positions_prompt(plan, real_geometry(), fetched, [67])
+    assert "Sessel (id 67) (image 2): centred at 50% from the left and 50% from the top" in text
+    assert "25% to 75% across" in text
+    assert "fills the area" not in text and "floor footprint" not in text
+
+
+def test_selection_is_drawn_into_the_guide():
+    from app.floor_grid import mark_selection
+
+    canvas = Image.new("RGB", (200, 100), "grey")
+    selection = routes._selection({"position": [0.5, 0.75], "remove": [SQUARE]})
+    mark_selection(canvas, selection, "armchair")
+    assert canvas.getpixel((50, 25)) != (128, 128, 128)  # outline corner

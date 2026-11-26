@@ -38,9 +38,11 @@ COPY . .
 
 # config.ROOM_IMAGE_PATH is relative, so it resolves under WORKDIR. The repo
 # ships assets/ empty; mount a room.png over this or POST `scene` per request.
-RUN mkdir -p assets
+# var/jobs holds job records and images in TASKS_MODE=local. Created here so
+# it is owned by `app` below, and so is a named volume mounted over it.
+RUN mkdir -p assets var/jobs
 
-# Nothing here writes to the image at runtime.
+# Only var/jobs is written at runtime (local mode).
 RUN useradd --create-home --uid 10001 app && chown -R app:app /app
 USER app
 
@@ -49,13 +51,14 @@ EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=4).status == 200 else 1)"
 
-# A generation holds its worker for the whole FLUX round trip, which
-# FLUX_TIMEOUT bounds at 180s — so the gunicorn timeout has to sit above that
-# or it kills the worker mid-poll. Threads, not more workers: each worker that
-# touches VGGT loads its own copy of the model.
+# Generations run as jobs (TASKS_MODE), so a request no longer waits for FLUX.
+# One worker process: each process that touches VGGT loads its own copy of the
+# model, and in local mode the job thread pool lives in that process. Threads
+# serve the short status polls. The timeout still covers the Cloud Tasks
+# worker route, which runs a whole generation inside one request.
 CMD ["gunicorn", "--bind", "0.0.0.0:5000", \
-     "--workers", "2", \
-     "--threads", "4", \
-     "--timeout", "300", \
+     "--workers", "1", \
+     "--threads", "8", \
+     "--timeout", "900", \
      "--access-logfile", "-", \
      "wsgi:app"]

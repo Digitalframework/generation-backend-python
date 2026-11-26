@@ -446,6 +446,26 @@ def mark_footprint(canvas, geometry, item):
               fill="white", stroke_width=2, stroke_fill="black")
 
 
+def mark_selection(canvas, selection, label):
+    """Outline the user's SAM selection and name the piece that replaces it.
+
+    Furniture swap: the replacement goes where the user selected, so image 1
+    shows that area - same black/white line and label as `mark_footprint`, but
+    taken straight from the selection instead of VGGT's floor projection.
+    """
+    width, height = canvas.size
+    draw = ImageDraw.Draw(canvas)
+    for outline in selection["outlines"]:
+        pts = [(int(round(x * width)), int(round(y * height))) for x, y in outline]
+        if len(pts) > 2:
+            for colour, line_width in [("black", 5), ("white", 2)]:
+                draw.line(pts + pts[:1], fill=colour, width=line_width)
+    cx, cy = selection["centre"]
+    draw.text((cx * width, cy * height), str(label).replace("_", " ").upper(),
+              font=_font(max(12, width // 65)), anchor="mm",
+              fill="white", stroke_width=2, stroke_fill="black")
+
+
 def _font(size):
     try:
         return ImageFont.load_default(size=size)

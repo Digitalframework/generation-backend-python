@@ -74,6 +74,10 @@ class Config:
     # compositing is bypassed. Set 0 to run the API without local ML inference.
     ROOM_GEOMETRY_ENABLED = os.getenv("ROOM_GEOMETRY_ENABLED", "1").lower() in ("1", "true", "yes")
     PERSON_HEIGHT_M = _float("PERSON_HEIGHT_M", 1.75)
+    # "Einzelne Möbel austauschen": measure the room's scale with Apple Depth Pro
+    # (app/depth_pro_scale.py) instead of assuming a camera height. Needs
+    # transformers>=4.50; without it the assumed height is used. Set 0 to turn off.
+    DEPTH_PRO_SCALE = os.getenv("DEPTH_PRO_SCALE", "1").lower() in ("1", "true", "yes")
 
     # SAM 2.1 for POST /api/segment_selection (app/sam_selection.py). Same GPU
     # selection as VGGT: ROCm and CUDA both appear as `cuda`. SAM_DEVICE forces
