@@ -75,12 +75,13 @@ from flask import Blueprint, current_app, g, jsonify, request, send_file
 
 from .auth import require_auth
 from .composite import CompositeResult, Placement, compose, load_cutout, placement_records
-from .floor_grid import mark_footprint, mark_selection, recover_corner_geometry, render_grid
+from .floor_grid import (mark_footprint, mark_selection, objects_mask, recover_corner_geometry,
+                         render_grid)
 from .errors import AppError, InsufficientTokens
 from .flux import MAX_REFERENCES
 from .job_store import QUEUED, public_view
 from .logctx import job_context, stage
-from .prompt_builder import (EMPTY_ROOM_PROMPT, REDESIGN_CLEANUP, ROOM_CLEANUP, build_prompt, catalogue_layout_spec, intro_block, reference_from_catalogue,
+from .prompt_builder import (EMPTY_ROOM_PROMPT, REDESIGN_CLEANUP, REDESIGN_EMPTIED, ROOM_CLEANUP, build_prompt, catalogue_layout_spec, intro_block, reference_from_catalogue,
                              resolve_type)
 from .storage import png_bytes
 
@@ -489,12 +490,23 @@ def _erase(scene, edits):
 
     import cv2
 
-    rgb = np.asarray(scene.convert("RGB"))
-    height, width = rgb.shape[:2]
+    width, height = scene.size
     mask = np.zeros((height, width), np.uint8)
     for polygon in polygons:
         points = np.round(np.asarray(polygon, dtype=float) * [width, height]).astype(np.int32)
         cv2.fillPoly(mask, [points], 255)
+    return _inpaint(scene, mask)
+
+
+def _inpaint(scene, mask):
+    """`scene` with `mask` (uint8, >0 = remove) grown by ~1% and filled in from
+    its surroundings (OpenCV Telea). Crude, but local and instant."""
+    import cv2
+
+    rgb = np.asarray(scene.convert("RGB"))
+    height, width = rgb.shape[:2]
+    if not mask.any():
+        return scene
     grow = max(2, round(0.01 * max(width, height)))
     mask = cv2.dilate(mask, np.ones((2 * grow + 1, 2 * grow + 1), np.uint8))
 
@@ -592,7 +604,8 @@ def _user_camera_height():
     return height * ratio
 
 
-def _composite(ids, specs, scenes, names, camera_height, token, edits=None, guide=False, features=None):
+def _composite(ids, specs, scenes, names, camera_height, token, edits=None, guide=False, features=None,
+               clear_room=False):
     """Plan the catalogue pieces and prepare the requested room reference.
 
     Returns `(result, geometry, names, fetched)`: the prompt builder needs the
@@ -645,6 +658,17 @@ def _composite(ids, specs, scenes, names, camera_height, token, edits=None, guid
         with stage(log, "erase replaced furniture",
                    placements=len(edits), outlines=sum(len(e["remove"]) for e in edits)):
             canvas = _erase(scenes[0], edits)
+    elif clear_room:
+        # Full redesign, one generation: paint out what VGGT sees standing on
+        # the floor (sofa, tables, chairs, equipment), so the model clears the
+        # room instead of keeping the big pieces. Walls, doors, windows and
+        # curtains are not objects on the floor and stay; VGGT still saw the
+        # original photo.
+        with stage(log, "erase existing furniture"):
+            mask = objects_mask(geometry).astype(np.uint8) * 255
+            log.info("erasing %.0f%% of the photo (furniture standing on the floor)",
+                     100 * float((mask > 0).mean()))
+            canvas = _inpaint(scenes[0], mask)
     try:
         with stage(log, "composite"):
             if guide:
@@ -920,6 +944,9 @@ def generate():
         "edits": edits,
         "room_features": features,
         "design_mode": design_mode,
+        # The main photo was already emptied with "Raum leeren": nothing to clear.
+        "room_already_empty": (request.form.get("room_already_empty") or "").lower()
+        in ("1", "true", "yes"),
         "camera_height_m": camera_height,
         "scene_names": scene_names,
         # Per-photo camera data from the UI; the stored PNGs lose image.info.
@@ -985,8 +1012,11 @@ def run_generation(params, scenes, uploads, token):
 
     # First, so the prompt can call it "image 1" — the room is what the
     # generation is conditioned on.
+    clear_room = (params.get("design_mode") == "redesign" and not params.get("room_already_empty")
+                  and getattr(_config(), "CLEAR_ROOM_ERASE", True))
     composited, geometry, scene_names, fetched = _composite(
-        ids, specs, scenes, params["scene_names"], params["camera_height_m"], token, edits, True, params.get("room_features")
+        ids, specs, scenes, params["scene_names"], params["camera_height_m"], token, edits, True,
+        params.get("room_features"), clear_room
     )
     references = [composited.image]
 
@@ -1024,7 +1054,8 @@ def run_generation(params, scenes, uploads, token):
             sections.append(ROOM_CLEANUP)
 
     if params.get("design_mode") == "redesign":
-        sections.append(REDESIGN_CLEANUP)
+        sections.append(REDESIGN_EMPTIED if params.get("room_already_empty")
+                        else REDESIGN_CLEANUP)
 
     fixed = _fixed_positions_prompt(composited.placement_plan, geometry, fetched, ids)
     if fixed:

@@ -243,7 +243,9 @@ def test_full_redesign_cleanup_is_mode_specific(client, wired, mode, expected):
     response = generate(client, design_mode=mode)
     assert response.json["status"] == "done"
     prompt = wired.flux.generate.call_args.args[0]
-    assert ("# PREPARE THE ROOM FOR REDESIGN" in prompt) == expected
+    # One generation either way; a full redesign clears the room in it.
+    assert ("# CLEAR THE ROOM" in prompt) == expected
+    assert wired.flux.generate.call_count == 1
 
 
 def test_cleanup_uses_only_original_photo_and_skips_reconstruction(client, wired):

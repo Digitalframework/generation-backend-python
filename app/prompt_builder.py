@@ -33,28 +33,41 @@ import re
 from dataclasses import dataclass, field
 
 EMPTY_ROOM_PROMPT = (
-    "Create a photograph of this same room completely empty and clean. Remove all movable "
-    "furniture, freestanding objects and loose clutter. Keep the original walls, windows, "
-    "doors, sockets, installed lamps, ceiling and flooring exactly as photographed. Preserve "
-    "the camera position and framing. Reconstruct only areas exposed by removal, matching "
-    "the surrounding textures, perspective and lighting. Keep all original openings and "
+    "Create a photograph of this same room completely empty and clean. Remove all furniture, "
+    "freestanding objects, wall decorations and loose clutter - sofas, chairs, tables, desks, "
+    "shelves, screens, equipment, boxes, rugs, bags, pictures and everything on the floor. "
+    "Keep exactly as photographed only the room itself: the walls, floor, ceiling, doors and "
+    "door frames, windows, curtains, sockets and switches, installed lamps and fixed "
+    "installations such as radiators. "
+    "Keep the same camera position, height, angle, lens and framing, and the same aspect "
+    "ratio. Reconstruct the areas exposed by removal with the original floor material, "
+    "colour, plank pattern and grain direction and the original wall colour, matching the "
+    "perspective and the room's own lighting and shadows. Keep all original openings and "
     "introduce no new windows, openings, furniture or decorations."
 )
 
 
+# For a full redesign whose image 1 was already emptied with "Raum leeren":
+# nothing left to clear, so only keep it that way.
+REDESIGN_EMPTIED = (
+    "# EMPTY ROOM\n"
+    "Image 1 shows the room already emptied for this redesign. Keep it that way: the "
+    "catalogue products are the only furniture in the finished photograph, and the walls, "
+    "floor, ceiling, doors, windows, curtains, sockets and lamps stay exactly as in image 1."
+)
+
 REDESIGN_CLEANUP = (
-    "# PREPARE THE ROOM FOR REDESIGN\n"
-    "Inspect the photographed room in image 1 before placing the catalogue products. "
-    "If it is already empty and clean, proceed directly to furnishing it. "
-    "If it is partially furnished (even a single existing sofa), fully furnished, or cluttered, "
-    "first clear all existing movable furniture, freestanding objects and loose clutter to "
-    "create an empty, clean room. Reconstruct only the surfaces those items concealed, "
-    "continuing the original materials, floor grain, lighting, shadows and perspective. "
-    "Preserve the walls, ceiling, flooring, windows, doors, sockets and installed lamps "
-    "exactly as photographed. Keep every original opening and create no new ones. "
-    "The grid, outlines and labels indicate planned placements. After preparing the room, "
-    "place every selected catalogue product from its reference at its marked position "
-    "and render the final furnished room."
+    "# CLEAR THE ROOM\n"
+    "The finished photograph shows this room emptied of everything it held and furnished "
+    "only with the catalogue products. The existing furniture has been painted out of "
+    "image 1, and those areas look smudged: show them as bare floor and wall. Remove every "
+    "other piece of furniture, object, decoration, rug, picture and loose item still visible "
+    "as well. Keep exactly as photographed only the room itself: the walls, floor, ceiling, "
+    "doors and door frames, windows, curtains, sockets and switches, installed lamps and "
+    "fixed installations such as radiators. Rebuild every uncovered area of floor and wall "
+    "with the original floor material, colour, plank pattern and grain direction and the "
+    "original wall colour, in the room's own perspective and light. Then place every "
+    "catalogue product at its marked position."
 )
 
 
