@@ -86,9 +86,15 @@ def create_storage(config):
     raise ValueError(f"unknown STORAGE_BACKEND {backend!r} (local | gcs)")
 
 
-def png_bytes(image):
+def png_bytes(image, keep_exif=False):
+    """PNG bytes; `keep_exif` carries the photo's EXIF along (eXIf chunk), so a
+    queued room photo still tells the job runner its lens (app/lens.py)."""
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
+    exif = image.getexif() if keep_exif else None
+    if exif:
+        image.save(buffer, format="PNG", exif=exif)
+    else:
+        image.save(buffer, format="PNG")
     return buffer.getvalue()
 
 

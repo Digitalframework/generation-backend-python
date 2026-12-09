@@ -89,6 +89,11 @@ PLAUSIBLE_CAMERA_HEIGHT_M = (0.5, 2.5)
 # Plane inlier band, as a fraction of the camera's height above the floor.
 # Relative, because at this point the scene has no metric scale yet.
 FLOOR_TOLERANCE = 0.012
+# Pixels seen at a grazing angle cover more floor; this caps that factor (1/0.2 = 5x).
+FLOOR_MIN_INCIDENCE = 0.2
+# A parallel plane below the first pick replaces it when its area is at least
+# this fraction of the first pick's: furniture tops are above the floor, never below.
+FLOOR_LOWER_PLANE_AREA = 0.25
 
 _MODELS = {}
 _MODEL_LOCK = threading.Lock()
@@ -183,13 +188,16 @@ def _autocast_dtype(device):
         return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
-def _predict(scenes, model_id, device, all_views=False):
+def _predict(scenes, model_id, device, all_views=False, focal_px=None):
     """Run VGGT once over every view: intrinsics, depth and confidence for frame 0.
 
     Extra views cost inference time and buy accuracy. VGGT attends across the
     whole batch, so a floor that is barely visible in frame 0 is still
     reconstructed from what frames 1 and 2 saw of it, and the intrinsics are
     constrained by more than one viewpoint.
+
+    `focal_px` (frame 0's focal length in photograph pixels, e.g. from EXIF)
+    replaces VGGT's own guess for frame 0; the principal point stays VGGT's.
     """
     import torch
 
@@ -213,6 +221,11 @@ def _predict(scenes, model_id, device, all_views=False):
         predictions["pose_enc"], images.shape[-2:]
     )
     intrinsics = intrinsic[0].float().cpu().numpy().astype(np.float64)
+    _predict.last_vggt_focal_px = float(intrinsics[0, 0, 0] * sx)
+    if focal_px:
+        # VGGT's intrinsics are at its own resolution: convert, then replace.
+        intrinsics[0, 0, 0] = focal_px / sx
+        intrinsics[0, 1, 1] = focal_px / sy
     K = intrinsics[0]
     depths = predictions["depth"][0, ..., 0].float().cpu().numpy()
     confidences = predictions["depth_conf"][0].float().cpu().numpy()
@@ -227,6 +240,9 @@ def _predict(scenes, model_id, device, all_views=False):
         points = _align_views(depths, intrinsics, transforms)
         return K, depth, conf, (sx, sy), points, confidences
     return K, depth, conf, (sx, sy)
+
+
+_predict.last_vggt_focal_px = None
 
 
 def _align_views(depths, intrinsics, extrinsics):
@@ -257,16 +273,25 @@ def _camera_points(depth, K, sx, sy):
 
 
 def _fit_floor(points, conf, seed=0):
-    """RANSAC the dominant near-horizontal plane below the camera.
+    """RANSAC the floor: the largest horizontal surface, and nothing lower.
 
-    Candidates are restricted to the lower half of the frame and to normals
-    within ~45 degrees of the image's vertical axis, which is what separates
-    the floor from a wall or a table top that happens to be larger in view.
+    Candidates come from the lower part of the frame, with normals within ~45
+    degrees of the image's vertical axis. Two rules keep a desk, a table, a
+    sofa seat or gym equipment in the foreground from winning:
+
+    * Area, not pixels. A surface twice as close fills four times the pixels,
+      so a desk at 0.7 m outvotes the whole floor at 3 m by pixel count. Each
+      point is weighted by the floor area its pixel covers (distance squared,
+      more at grazing angles), so the room's biggest horizontal surface wins -
+      which is the floor.
+    * Lowest plane. Furniture tops are always above the floor, so if a parallel
+      plane further down has real support, that one is the floor.
     """
     height, width, _ = points.shape
     band = points[int(height * 0.45) :].reshape(-1, 3)
     weights = conf[int(height * 0.45) :].reshape(-1)
 
+    total = len(band)
     keep = np.isfinite(band).all(1) & (band[:, 2] > 1e-3) & (weights > MIN_CONFIDENCE)
     band = band[keep]
     if len(band) < 200:
@@ -274,42 +299,103 @@ def _fit_floor(points, conf, seed=0):
             "VGGT returned too little confident depth below the camera to fit a "
             "floor — is this a photograph of a room interior?"
         )
+    _fit_floor.last = {"band_px": total, "confident_px": int(len(band)),
+                       "conf_median": round(float(np.median(weights)), 2)}
 
     rng = np.random.default_rng(seed)
     scale = float(np.median(np.abs(band[:, 1])) + 1e-6)  # rough camera height
-    tolerance = FLOOR_TOLERANCE * scale * 3
+    base_tolerance = FLOOR_TOLERANCE * scale * 3
+    distance = np.linalg.norm(band, axis=1)
+    rays = band / distance[:, None]
+    # Depth noise grows with distance: a far floor point is as good as a near one.
+    tolerance = base_tolerance * np.clip(distance / np.median(distance), 0.5, 3.0)
+    area_scale = (distance / np.median(distance)) ** 2
 
-    best_n, best_d, best_count = None, None, 0
-    for _ in range(600):
-        trio = band[rng.choice(len(band), 3, replace=False)]
-        n = np.cross(trio[1] - trio[0], trio[2] - trio[0])
-        norm = np.linalg.norm(n)
-        if norm < 1e-9:
-            continue
-        n /= norm
-        if abs(n[1]) < 0.7:  # not a floor: too far from horizontal
-            continue
-        d = -float(n @ trio[0])
-        count = int((np.abs(band @ n + d) < tolerance).sum())
-        if count > best_count:
-            best_n, best_d, best_count = n, d, count
+    def area(n, inliers):
+        """Floor area (relative units) covered by the inlier pixels of plane n."""
+        incidence = np.maximum(np.abs(rays[inliers] @ n), FLOOR_MIN_INCIDENCE)
+        return float((area_scale[inliers] / incidence).sum())
 
-    if best_n is None or best_count < len(band) * 0.05:
+    def ransac(candidates, iterations, normal_near=None):
+        """Best plane by covered area among `candidates` (bool mask over band)."""
+        index = np.flatnonzero(candidates)
+        if len(index) < 3:
+            return None
+        # Sample far points as often as their area says they matter.
+        sample_p = area_scale[index] / area_scale[index].sum()
+        best = None
+        for _ in range(iterations):
+            trio = band[rng.choice(index, 3, replace=False, p=sample_p)]
+            n = np.cross(trio[1] - trio[0], trio[2] - trio[0])
+            norm = np.linalg.norm(n)
+            if norm < 1e-9:
+                continue
+            n /= norm
+            if abs(n[1]) < 0.7:  # not a floor: too far from horizontal
+                continue
+            if normal_near is not None and abs(n @ normal_near) < np.cos(np.deg2rad(10)):
+                continue
+            d = -float(n @ trio[0])
+            inliers = candidates & (np.abs(band @ n + d) < tolerance)
+            score = area(n, inliers)
+            if best is None or score > best[2]:
+                best = (n, d, score, int(inliers.sum()))
+        return best
+
+    def refit(n, d):
+        """Least-squares refit on the inliers; normal pointing up (camera y is down)."""
+        inliers = band[np.abs(band @ n + d) < tolerance]
+        centroid = inliers.mean(0)
+        _u, _s, vt = np.linalg.svd(inliers - centroid, full_matrices=False)
+        n = vt[-1]
+        d = -float(n @ centroid)
+        if n[1] > 0:
+            n, d = -n, -d
+        return n / np.linalg.norm(n), d
+
+    everything = np.ones(len(band), bool)
+    best = ransac(everything, 600)
+    if best is None or best[3] < len(band) * 0.02:
         raise ValueError("no floor plane found in the scene's depth")
+    n, d = refit(best[0], best[1])
+    best_area = best[2]
 
-    # Least-squares refit on the inliers: RANSAC picks the support, three
-    # points pick a poor normal.
-    inliers = band[np.abs(band @ best_n + best_d) < tolerance]
-    centroid = inliers.mean(0)
-    _u, _s, vt = np.linalg.svd(inliers - centroid, full_matrices=False)
-    n = vt[-1]
-    d = -float(n @ centroid)
+    # Step down while a parallel plane below the current one has real support.
+    for _ in range(3):
+        below = (band @ n + d) < -2 * tolerance
+        if below.sum() < max(100, len(band) * 0.01):
+            break
+        lower = ransac(below, 300, normal_near=n)
+        if lower is None or lower[2] < FLOOR_LOWER_PLANE_AREA * best_area:
+            break
+        candidate_n, candidate_d = refit(lower[0], lower[1])
+        if candidate_d <= d:  # refit drifted back up: not a lower plane
+            break
+        log.info("floor: a parallel plane %.0f%% further below has %.0f%% of the area of the "
+                 "first pick; taking it as the floor (the first was furniture)",
+                 100 * (candidate_d / d - 1), 100 * lower[2] / best_area)
+        n, d = candidate_n, candidate_d
 
-    if n[1] > 0:  # point the normal up (camera y is down)
-        n, d = -n, -d
     if d <= 1e-6:
         raise ValueError("the fitted floor is level with or above the camera")
-    return n / np.linalg.norm(n), d
+    on = np.abs(band @ n + d) < tolerance
+    below_now = (band @ n + d) < -2 * tolerance
+    info = _fit_floor.last
+    info.update({
+        "inlier_px": int(on.sum()),
+        "inlier_share": round(float(on.mean()), 3),
+        "below_px": int(below_now.sum()),
+        "below_share": round(float(below_now.mean()), 3),
+        "tilt_deg": round(float(np.degrees(np.arccos(min(1.0, abs(n[1]))))), 1),
+        "stepped_down": bool(d > float(refit(best[0], best[1])[1]) + 1e-9),
+    })
+    log.info("floor fit: %s", info)
+    _fit_floor.inliers = (keep, on, below_now)
+    return n, d
+
+
+_fit_floor.last = {}
+_fit_floor.inliers = None
 
 
 def _floor_profile(points, n, d, conf, width, sx):
@@ -440,6 +526,9 @@ def _fallback_room_dimensions(all_points, all_conf, normal, distance, camera_hei
         return {
             "value_m": round(value, 2),
             "status": "estimated",
+            # Extents include whatever VGGT saw through windows and open doors,
+            # so width/length can come out far too big; see trusted_dimension.
+            "source": "pointcloud_fallback",
             "reason": "Robust 3D point-cloud extent fallback; use as an approximate room-scale value.",
         }
 
@@ -458,6 +547,22 @@ def _fallback_room_dimensions(all_points, all_conf, normal, distance, camera_hei
             "Width is the estimated room axis most aligned with the first camera's right direction.",
         ],
     }
+
+
+def _log_dimensions(dimensions):
+    from .room_dimensions import trusted_dimension
+
+    parts = []
+    for axis in ("width", "length", "height"):
+        entry = (dimensions or {}).get(axis) or {}
+        value = entry.get("value_m")
+        if value is None:
+            parts.append(f"{axis} n/a")
+            continue
+        source = entry.get("source", "planes")
+        used = "used" if trusted_dimension(dimensions, axis) is not None else "IGNORED"
+        parts.append(f"{axis} {value:.2f} m ({source}, {used})")
+    log.info("room dimensions: %s", ", ".join(parts))
 
 
 def _fill_missing_dimensions(primary, fallback):
@@ -516,6 +621,10 @@ class SceneGeometry:
     # Where `camera_height_m` came from: "camera_height" (assumed from the
     # user's height) or "depth_pro" (measured, see depth_pro_scale.py).
     scale_source: str = "camera_height"
+    # Assumed vs Depth Pro scale side by side, when Depth Pro ran (furniture
+    # swap, or DEPTH_PRO_COMPARE for testing). Logged; never changes the result
+    # unless `scale_source` says "depth_pro". See `_scale_comparison`.
+    scale_comparison: dict = None
 
     def __post_init__(self):
         self._K_inv = np.linalg.inv(self.K)
@@ -647,9 +756,11 @@ class SceneGeometry:
 # entry point
 # --------------------------------------------------------------------------- #
 def _open(source):
+    from .lens import upright
+
     image = Image.open(source)
     image.load()
-    return image
+    return upright(image)
 
 
 def _cache_key(scenes, model_id):
@@ -663,35 +774,156 @@ def _cache_key(scenes, model_id):
     return f"{model_id}:{'+'.join(parts)}:{digest.hexdigest()}"
 
 
-def _depth_pro_camera_height(scene, depth, conf, distance, device):
-    """Camera height in metres from Depth Pro, or None with the reason logged."""
+def _depth_pro_measure(scene, depth, conf, distance, device):
+    """Raw camera height in metres from Depth Pro, and why not if it failed.
+
+    Returns `(height, None)` or `(None, reason)`. No plausibility check: the
+    comparison log wants the raw number even when it would be rejected.
+    """
     from . import depth_pro_scale
 
     try:
         metric = depth_pro_scale.metric_depth(scene, device)
     except ImportError as exc:
-        log.warning("Depth Pro unavailable (%s); keeping the assumed camera height. "
-                    "Install with: pip install \"transformers>=4.50\"", exc)
-        return None
+        return None, (f"Depth Pro unavailable ({exc}). "
+                      "Install with: pip install \"transformers>=4.50\"")
     except Exception as exc:  # noqa: BLE001 - a scale aid must never fail a generation
-        log.warning("Depth Pro failed (%s); keeping the assumed camera height", exc)
-        return None
+        return None, f"Depth Pro failed ({exc})"
 
+    focal = getattr(metric, "focal_px", None)
+    if focal is not None:
+        _depth_pro_measure.last_focal_px = focal
     per_unit = depth_pro_scale.metres_per_unit(depth, conf, metric, MIN_CONFIDENCE)
     if per_unit is None:
-        log.warning("too little depth both models trust; keeping the assumed camera height")
-        return None
-    height = abs(float(distance)) * per_unit
+        return None, "too little depth both models trust"
+    return abs(float(distance)) * per_unit, None
+
+
+_depth_pro_measure.last_focal_px = None
+
+
+def _plausible_height(height):
     low, high = PLAUSIBLE_CAMERA_HEIGHT_M
-    if not low <= height <= high:
+    return height is not None and low <= height <= high
+
+
+def _depth_pro_camera_height(scene, depth, conf, distance, device):
+    """Camera height in metres from Depth Pro, or None with the reason logged."""
+    height, reason = _depth_pro_measure(scene, depth, conf, distance, device)
+    if height is None:
+        log.warning("%s; keeping the assumed camera height", reason)
+        return None
+    if not _plausible_height(height):
         log.warning("Depth Pro camera height %.2f m is implausible; keeping the assumed one",
                     height)
         return None
     return height
 
 
+# A German living room's ceiling; outside this the scale is suspect.
+PLAUSIBLE_CEILING_M = (2.3, 2.9)
+
+
+def _focal_comparison(width, height, vggt_px, depth_pro_px, exif, override):
+    """VGGT's focal length next to Depth Pro's and the phone's, in px and degrees."""
+    from .lens import horizontal_fov_deg
+
+    def entry(px):
+        if not px:
+            return None
+        return {"px": round(float(px), 1), "hfov_deg": round(horizontal_fov_deg(px, width), 1)}
+
+    result = {
+        "used": override or "vggt",
+        "vggt": entry(vggt_px),
+        "depth_pro": entry(depth_pro_px),
+        "exif": entry(exif.get("focal_px")),
+        "lens": exif.get("lens") or exif.get("model"),
+        "focal_35mm": exif.get("focal_35mm"),
+        "ultra_wide": exif.get("ultra_wide"),
+        "size": [int(width), int(height)],
+    }
+    reference = result["exif"] or result["depth_pro"]
+    if reference and result["vggt"]:
+        result["vggt_vs_reference"] = round(result["vggt"]["px"] / reference["px"], 3)
+    return result
+
+
+def _log_focal_comparison(f):
+    def fmt(e):
+        return "n/a" if not e else f"{e['px']:.0f}px/{e['hfov_deg']:.0f}deg"
+
+    log.info("focal comparison: VGGT %s | Depth Pro %s | EXIF %s (%s, %s mm eq.) | using %s%s",
+             fmt(f["vggt"]), fmt(f["depth_pro"]), fmt(f["exif"]), f["lens"] or "no lens EXIF",
+             f["focal_35mm"] or "?", f["used"],
+             f" | VGGT/reference {f['vggt_vs_reference']:.2f}" if "vggt_vs_reference" in f else "")
+    if f["ultra_wide"]:
+        log.warning("main photo is from an ultra-wide lens (%s mm eq.); VGGT's room "
+                    "proportions are least reliable there", f["focal_35mm"])
+
+
+def _scale_comparison(assumed_m, measured_m, reason, used_m, scale_source, dimensions):
+    """Both scales side by side, with the room size each one implies.
+
+    Room size is linear in the camera height, so the dimensions solved at
+    `used_m` are rescaled for the other estimate instead of solved twice.
+    """
+    def room_at(height_m):
+        if height_m is None:
+            return None
+        factor = height_m / used_m
+        room = {}
+        for axis in ("width", "length", "height"):
+            value = (dimensions.get(axis) or {}).get("value_m")
+            room[axis] = None if value is None else round(value * factor, 2)
+        return room
+
+    estimates = {"camera_height": room_at(assumed_m), "depth_pro": room_at(measured_m)}
+    low, high = PLAUSIBLE_CEILING_M
+    ceiling_ok = {
+        name: (None if not room or room["height"] is None else low <= room["height"] <= high)
+        for name, room in estimates.items()
+    }
+    return {
+        "used": scale_source,
+        "assumed_camera_height_m": round(assumed_m, 3),
+        "depth_pro_camera_height_m": None if measured_m is None else round(measured_m, 3),
+        "depth_pro_plausible": _plausible_height(measured_m),
+        "depth_pro_error": reason,
+        # >1: Depth Pro sees a bigger room than the assumed height gives.
+        "ratio_depth_pro_to_assumed": (None if measured_m is None
+                                       else round(measured_m / assumed_m, 3)),
+        "room_m": estimates,
+        "ceiling_plausible": ceiling_ok,
+    }
+
+
+def _log_scale_comparison(c):
+    def fmt(room):
+        if not room:
+            return "n/a"
+        return "x".join("?" if room[a] is None else f"{room[a]:.2f}"
+                        for a in ("width", "length", "height"))
+
+    if c["depth_pro_camera_height_m"] is None:
+        log.info("scale comparison: assumed camera %.2f m, Depth Pro n/a (%s); room WxLxH %s; "
+                 "using %s", c["assumed_camera_height_m"], c["depth_pro_error"],
+                 fmt(c["room_m"]["camera_height"]), c["used"])
+        return
+    log.info(
+        "scale comparison: camera assumed %.2f m vs Depth Pro %.2f m (ratio %.2f%s) | "
+        "room WxLxH assumed %s vs Depth Pro %s | ceiling plausible assumed=%s depth_pro=%s | "
+        "using %s",
+        c["assumed_camera_height_m"], c["depth_pro_camera_height_m"],
+        c["ratio_depth_pro_to_assumed"], "" if c["depth_pro_plausible"] else ", implausible",
+        fmt(c["room_m"]["camera_height"]), fmt(c["room_m"]["depth_pro"]),
+        c["ceiling_plausible"]["camera_height"], c["ceiling_plausible"]["depth_pro"],
+        c["used"],
+    )
+
+
 def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, verbose=False,
-                metric_scale=False):
+                metric_scale=False, compare_scale=False, focal_override=None):
     """Solve a room photograph into a `SceneGeometry`.
 
     `scene` is a PIL image, a path, or a list of either: several views of the
@@ -703,6 +935,13 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
 
     `metric_scale=True` measures the camera height with Depth Pro instead and
     uses `camera_height_m` only as the fallback. Room shape is VGGT's either way.
+
+    `compare_scale=True` runs Depth Pro even without `metric_scale`, only to log
+    and attach both scales (`SceneGeometry.scale_comparison`); the assumed
+    camera height is still the one used.
+
+    `focal_override="exif"` replaces VGGT's focal length for the main photo with
+    the phone's: the UI's `room_meta`, else the file's EXIF (see lens.py).
     """
     scenes = scene if isinstance(scene, (list, tuple)) else [scene]
     if not scenes:
@@ -711,10 +950,18 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
     scene = scenes[0]
     if not np.isfinite(camera_height_m) or camera_height_m <= 0:
         raise ValueError("camera_height_m must be finite and positive")
+    from .lens import photo_lens
+
+    exif = photo_lens(scene)
+    focal_px = exif.get("focal_px") if focal_override == "exif" else None
+    if focal_override == "exif" and not focal_px:
+        log.info("no focal length from the phone for the main photo (no room_meta, "
+                 "no EXIF); keeping VGGT's guess")
 
     # Room dimensions are metric, unlike the cached floor's model units.
     # A measured scale does not depend on the assumed height, so it is not keyed on it.
-    key = (_cache_key(scenes, model), "depth_pro" if metric_scale else float(camera_height_m))
+    key = (_cache_key(scenes, model), "depth_pro" if metric_scale else float(camera_height_m),
+           bool(compare_scale) and not metric_scale, focal_px)
     with _SOLVED_LOCK:
         solved = _SOLVED.get(key)
         if solved is not None:
@@ -723,14 +970,24 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
     if solved is None:
         device = _resolve_device(device)
         K, depth, conf, (sx, sy), all_points, all_conf = _predict(
-            scenes, model, device, all_views=True
+            scenes, model, device, all_views=True, focal_px=focal_px
         )
+        vggt_focal_px = _predict.last_vggt_focal_px  # VGGT's own guess, before any override
+        _depth_pro_measure.last_focal_px = None
         points = _camera_points(depth, K, sx, sy)
         normal, distance = _fit_floor(points, conf)
         scale_source = "camera_height"
+        assumed_m = float(camera_height_m)
+        measured = reason = None
+        if metric_scale or compare_scale:
+            measured, reason = _depth_pro_measure(scene, depth, conf, distance, device)
         if metric_scale:
-            measured = _depth_pro_camera_height(scene, depth, conf, distance, device)
-            if measured is not None:
+            if measured is None:
+                log.warning("%s; keeping the assumed camera height", reason)
+            elif not _plausible_height(measured):
+                log.warning("Depth Pro camera height %.2f m is implausible; keeping the "
+                            "assumed one", measured)
+            else:
                 log.info("camera height %.2f m from Depth Pro (assumed %.2f m)",
                          measured, camera_height_m)
                 camera_height_m, scale_source = measured, "depth_pro"
@@ -738,11 +995,25 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
             all_points, all_conf, normal, distance, camera_height_m,
             min_confidence=MIN_CONFIDENCE,
         )
+        if dimensions.get("diagnostics"):
+            log.info("wall fit: %s", dimensions["diagnostics"])
         fallback_dimensions = _fallback_room_dimensions(
             all_points, all_conf, normal, distance, camera_height_m,
             min_confidence=MIN_CONFIDENCE,
         )
         dimensions = _fill_missing_dimensions(dimensions, fallback_dimensions)
+        _log_dimensions(dimensions)
+        comparison = None
+        if metric_scale or compare_scale:
+            comparison = _scale_comparison(assumed_m, measured, reason, float(camera_height_m),
+                                           scale_source, dimensions)
+            _log_scale_comparison(comparison)
+        focal = _focal_comparison(scene.width, scene.height, vggt_focal_px,
+                                  _depth_pro_measure.last_focal_px, exif,
+                                  "exif" if focal_px else None)
+        _log_focal_comparison(focal)
+        if comparison is not None:
+            comparison["focal"] = focal
 
         rows_small = points.shape[0]
         first, xs_small = _floor_profile(points, normal, distance, conf, scene.width, sx)
@@ -757,7 +1028,7 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
         height_map = height_above * camera_height_m / abs(distance)
         height_map = np.where(conf > MIN_CONFIDENCE, height_map, np.nan)
         solved = (K, normal, distance, floor_v, dimensions, walls, on_plane, height_map,
-                  float(camera_height_m), scale_source)
+                  float(camera_height_m), scale_source, comparison)
         with _SOLVED_LOCK:
             _SOLVED[key] = solved
             while len(_SOLVED) > _SOLVED_MAX:
@@ -770,7 +1041,7 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
             )
 
     (K, normal, distance, floor_v, dimensions, walls, on_plane, height_map,
-     camera_height_m, scale_source) = solved
+     camera_height_m, scale_source, comparison) = solved
     geometry = SceneGeometry(
         K=K,
         normal=normal,
@@ -784,6 +1055,7 @@ def solve_scene(scene, camera_height_m=1.10, model=DEFAULT_MODEL, device=None, v
         floor_mask=on_plane,
         height_map_m=height_map,
         scale_source=scale_source,
+        scale_comparison=comparison,
     )
     if verbose:
         print(

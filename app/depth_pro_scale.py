@@ -13,7 +13,8 @@ metric-to-VGGT ratio as the floor beneath it.
 
 Only the *scale* comes from here. Room shape (floor plane, walls) is still
 VGGT's, fitted exactly as before. Used for "Einzelne Möbel austauschen" only;
-a full redesign keeps the camera-height scale.
+a full redesign keeps the camera-height scale. With DEPTH_PRO_COMPARE (testing)
+it also runs there, but only to log both scales side by side.
 
 The model is loaded on first use and kept for the process, like VGGT and SAM.
 Install: `pip install "transformers>=4.50"`. Without it, callers fall back to
@@ -68,8 +69,18 @@ def describe_device(device):
     return f"{runtime} - {torch.cuda.get_device_name(device)}"
 
 
+class MetricDepth(np.ndarray):
+    """A depth map that also carries Depth Pro's focal length (`focal_px`)."""
+
+    focal_px = None
+
+
 def metric_depth(image, device, model_id=DEFAULT_MODEL):
-    """Depth in metres for every pixel of `image` (PIL), shape (height, width)."""
+    """Depth in metres for every pixel of `image` (PIL), shape (height, width).
+
+    Depth Pro also estimates the focal length; it rides along as
+    `result.focal_px` (pixels at the image's size), or None.
+    """
     import torch
 
     processor, model = _load(model_id, device)
@@ -81,7 +92,10 @@ def metric_depth(image, device, model_id=DEFAULT_MODEL):
     result = processor.post_process_depth_estimation(
         outputs, target_sizes=[(rgb.height, rgb.width)]
     )[0]
-    return result["predicted_depth"].float().cpu().numpy()
+    depth = result["predicted_depth"].float().cpu().numpy().view(MetricDepth)
+    focal = result.get("focal_length")
+    depth.focal_px = None if focal is None else float(focal)
+    return depth
 
 
 def metres_per_unit(vggt_depth, vggt_conf, metric, min_confidence):
@@ -93,7 +107,7 @@ def metres_per_unit(vggt_depth, vggt_conf, metric, min_confidence):
     cancel instead of skewing the result.
     """
     rows, cols = vggt_depth.shape
-    metric = cv2.resize(metric.astype(np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
+    metric = cv2.resize(np.asarray(metric, dtype=np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
     keep = (
         np.isfinite(vggt_depth) & np.isfinite(metric)
         & (vggt_depth > 1e-6)

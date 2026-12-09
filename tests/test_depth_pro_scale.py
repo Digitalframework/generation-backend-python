@@ -86,3 +86,43 @@ def test_depth_pro_can_be_switched_off(app, monkeypatch):
         finally:
             app.config["APP_CONFIG"].DEPTH_PRO_SCALE = True
     assert solve.call_args.kwargs["metric_scale"] is False
+
+
+def test_compare_runs_depth_pro_for_full_redesign(app, monkeypatch):
+    solve = Mock(return_value=SimpleNamespace(walls=[]))
+    monkeypatch.setattr(routes, "solve_scene", solve)
+    with app.app_context():
+        app.config["APP_CONFIG"].DEPTH_PRO_COMPARE = True
+        routes._reconstruct(["scene"], 1.3, metric_scale=False)
+    assert solve.call_args.kwargs["metric_scale"] is False
+    assert solve.call_args.kwargs["compare_scale"] is True
+
+
+def test_compare_can_be_switched_off(app, monkeypatch):
+    solve = Mock(return_value=SimpleNamespace(walls=[]))
+    monkeypatch.setattr(routes, "solve_scene", solve)
+    with app.app_context():
+        app.config["APP_CONFIG"].DEPTH_PRO_COMPARE = False
+        try:
+            routes._reconstruct(["scene"], 1.3, metric_scale=False)
+        finally:
+            app.config["APP_CONFIG"].DEPTH_PRO_COMPARE = True
+    assert solve.call_args.kwargs["compare_scale"] is False
+
+
+def test_scale_comparison_rescales_room_for_each_estimate():
+    dims = {"width": {"value_m": 7.7}, "length": {"value_m": 9.1}, "height": {"value_m": 3.1}}
+    c = vggt_scene._scale_comparison(1.28, 1.04, None, 1.28, "camera_height", dims)
+    assert c["used"] == "camera_height"
+    assert c["room_m"]["camera_height"] == {"width": 7.7, "length": 9.1, "height": 3.1}
+    assert c["room_m"]["depth_pro"]["height"] == pytest.approx(3.1 * 1.04 / 1.28, abs=0.01)
+    assert c["ceiling_plausible"] == {"camera_height": False, "depth_pro": True}
+    assert c["ratio_depth_pro_to_assumed"] == pytest.approx(1.04 / 1.28, abs=0.001)
+
+
+def test_scale_comparison_without_depth_pro():
+    dims = {"width": {"value_m": None}, "height": {"value_m": 2.5}}
+    c = vggt_scene._scale_comparison(1.3, None, "Depth Pro failed (x)", 1.3, "camera_height", dims)
+    assert c["room_m"]["depth_pro"] is None
+    assert c["depth_pro_error"] == "Depth Pro failed (x)"
+    vggt_scene._log_scale_comparison(c)  # must not raise

@@ -85,6 +85,7 @@ from .prompt_builder import (EMPTY_ROOM_PROMPT, REDESIGN_CLEANUP, ROOM_CLEANUP, 
 from .storage import png_bytes
 
 from .vggt_scene import solve_scene
+from .lens import clean_client_meta, upright
 from . import sam_selection
 from .placement_plan import check_fixed_placements, plan_placements, PlacementConflict
 from .scene_validation import bad_request as _bad
@@ -179,6 +180,30 @@ def _image_ids():
 MAX_ROOMS = 3
 
 
+def _room_meta(count):
+    """`room_meta`: a JSON list, one entry (or null) per `rooms` photo, of the few
+    camera fields the UI read from each original file - focal35mm above all.
+    Optional; anything unknown or out of range is dropped, never an error."""
+    raw = request.form.get("room_meta")
+    if not raw:
+        return []
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        log.warning("room_meta is not JSON; ignoring it")
+        return []
+    if not isinstance(entries, list):
+        return []
+    return [clean_client_meta(entry) for entry in entries[:count]]
+
+
+def attach_room_meta(images, metas):
+    """Put each photo's camera data on the image, where solve_scene finds it."""
+    for image, meta in zip(images, metas):
+        if meta:
+            image.info["photo_meta"] = meta
+
+
 def _scenes():
     """Every view of the room, first one first.
 
@@ -207,7 +232,8 @@ def _scenes():
                 raise _bad(
                     f"rooms[{index - 1}] ({upload.filename}) is not a readable image"
                 ) from None
-            images.append(image)
+            images.append(upright(image))
+        attach_room_meta(images, _room_meta(len(images)))
         return images, [f"room{i}.png" for i in range(1, len(images) + 1)]
 
     upload = request.files.get("scene")
@@ -217,11 +243,13 @@ def _scenes():
             image.load()
         except UnidentifiedImageError:
             raise _bad("`scene` is not a readable image") from None
-        return [image], ["room1.png"]
+        images = [upright(image)]
+        attach_room_meta(images, _room_meta(1))
+        return images, ["room1.png"]
 
     path = getattr(_config(), "ROOM_IMAGE_PATH", Path("assets/room.png"))
     try:
-        image = Image.open(path)
+        image = upright(Image.open(path))
         image.load()
     except FileNotFoundError:
         raise AppError(
@@ -668,19 +696,30 @@ def _reconstruct(scenes, camera_height, metric_scale=False):
 
     `metric_scale` measures the camera height with Depth Pro (furniture swap
     only); `camera_height` is then just the fallback. DEPTH_PRO_SCALE=0 turns it off.
+
+    DEPTH_PRO_COMPARE (testing) also runs Depth Pro where the assumed height is
+    used, e.g. a full redesign, and logs both scales; the result does not change.
     """
-    metric_scale = metric_scale and getattr(_config(), "DEPTH_PRO_SCALE", True)
-    label = "room reconstruction (VGGT + Depth Pro)" if metric_scale else "room reconstruction (VGGT)"
+    config = _config()
+    metric_scale = metric_scale and getattr(config, "DEPTH_PRO_SCALE", True)
+    compare_scale = not metric_scale and getattr(config, "DEPTH_PRO_COMPARE", False)
+    focal_override = getattr(config, "FOCAL_OVERRIDE", "exif")
+    focal_override = focal_override if focal_override == "exif" else None
+    label = ("room reconstruction (VGGT + Depth Pro)" if metric_scale
+             else "room reconstruction (VGGT, Depth Pro compare)" if compare_scale
+             else "room reconstruction (VGGT)")
     try:
         with stage(log, label, views=len(scenes), camera_height_m=round(camera_height, 3)):
-            return solve_scene(scenes, camera_height_m=camera_height, metric_scale=metric_scale)
+            return solve_scene(scenes, camera_height_m=camera_height, metric_scale=metric_scale,
+                               compare_scale=compare_scale, focal_override=focal_override)
     except ValueError as exc:
         if len(scenes) < 2:
             raise
         log.warning("reconstruction from %d views failed (%s); retrying with the "
                     "main photo only", len(scenes), exc)
     with stage(log, f"{label}, main photo only", camera_height_m=round(camera_height, 3)):
-        return solve_scene(scenes[:1], camera_height_m=camera_height, metric_scale=metric_scale)
+        return solve_scene(scenes[:1], camera_height_m=camera_height, metric_scale=metric_scale,
+                           compare_scale=compare_scale, focal_override=focal_override)
 
 
 def _room_features():
@@ -871,7 +910,7 @@ def generate():
     for kind, images in (("rooms", scenes), ("references", references)):
         for index, image in enumerate(images):
             key = f"{job_id}/{kind}/{index}.png"
-            storage.put(key, png_bytes(image), "image/png")
+            storage.put(key, png_bytes(image, keep_exif=kind == "rooms"), "image/png")
             inputs[kind].append(key)
 
     params = {
@@ -883,6 +922,8 @@ def generate():
         "design_mode": design_mode,
         "camera_height_m": camera_height,
         "scene_names": scene_names,
+        # Per-photo camera data from the UI; the stored PNGs lose image.info.
+        "room_meta": [image.info.get("photo_meta") for image in scenes],
         "aspect_ratio": aspect_ratio,
         "output_format": output_format,
         "seed": seed,
@@ -938,6 +979,7 @@ def run_generation(params, scenes, uploads, token):
             safety_tolerance=params["safety_tolerance"])
         return {"image": image, "references_used": 1, "catalogue_images": 0}
 
+    attach_room_meta(scenes, params.get("room_meta") or [])
     ids, specs = params["image_ids"], params["placements"]
     edits = params.get("edits") or []  # jobs queued before edits existed have none
 
@@ -1098,6 +1140,7 @@ def segment_selection():
     try:
         image = Image.open(upload.stream)
         image.load()
+        image = upright(image)
     except UnidentifiedImageError:
         raise _bad("`image` is not a readable image") from None
 

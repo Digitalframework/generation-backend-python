@@ -855,11 +855,12 @@ def room_block(geometry, scene_name="room.png"):
 
     dimensions = getattr(geometry, "room_dimensions", {})
     if dimensions:
+        from .room_dimensions import trusted_dimension
+
         parts = []
         for key, word in (("width", "wide"), ("length", "long"), ("height", "high")):
-            estimate = dimensions.get(key, {})
-            value = estimate.get("value_m")
-            if estimate.get("status") == "estimated" and value is not None:
+            value = trusted_dimension(dimensions, key)
+            if value is not None:
                 parts.append(f"{value:.1f} m {word}")
         if not parts:
             return ""

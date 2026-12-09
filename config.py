@@ -78,6 +78,15 @@ class Config:
     # (app/depth_pro_scale.py) instead of assuming a camera height. Needs
     # transformers>=4.50; without it the assumed height is used. Set 0 to turn off.
     DEPTH_PRO_SCALE = os.getenv("DEPTH_PRO_SCALE", "1").lower() in ("1", "true", "yes")
+    # Testing: also run Depth Pro where the assumed camera height is used
+    # ("Raum komplett neu gestalten") and log both scales and the room size each
+    # implies ("scale comparison: ..."). The result is unchanged. Set 0 to skip.
+    DEPTH_PRO_COMPARE = os.getenv("DEPTH_PRO_COMPARE", "1").lower() in ("1", "true", "yes")
+    # "exif" (default): VGGT uses the phone's focal length for the main photo
+    # when known - from the UI's `room_meta`, else the file's EXIF (app/lens.py).
+    # "off" keeps VGGT's own guess. The log compares VGGT, Depth Pro and the
+    # phone either way ("focal comparison: ...").
+    FOCAL_OVERRIDE = os.getenv("FOCAL_OVERRIDE", "exif").strip().lower()
 
     # SAM 2.1 for POST /api/segment_selection (app/sam_selection.py). Same GPU
     # selection as VGGT: ROCm and CUDA both appear as `cuda`. SAM_DEVICE forces

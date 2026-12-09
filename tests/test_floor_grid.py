@@ -236,3 +236,25 @@ def test_baseboards_recover_missing_back_wall_from_visible_corner():
     assert len(recovered.walls) == 3
     assert recovered.walls[-1].inward @ back.inward > .99
     assert len(geometry.walls) == 2
+
+
+def test_mat_edge_in_front_of_the_floor_is_not_a_baseboard():
+    """A long straight edge (gym mat, step board) closer than where VGGT sees
+    the floor end must not become the back wall and cut the grid short."""
+    import numpy as _np
+    from PIL import Image as _Image, ImageDraw as _Draw
+
+    from app import floor_grid as _fg
+    from app.vggt_scene import SceneGeometry
+
+    width, height, tilt, f = 800, 600, _np.deg2rad(35), 330.0
+    photo = _Image.new("RGB", (width, height), (200, 200, 200))
+    draw = _Draw.Draw(photo)
+    draw.rectangle([150, 430, 650, height], fill=(20, 20, 20))  # mat: edge at y=430
+    floor_edge = _np.full(width, 350.0)  # VGGT sees floor up to y=350, 80 px past the mat
+    geometry = SceneGeometry(
+        K=_np.array([[f, 0, width / 2], [0, f, height / 2], [0, 0, 1.]]),
+        normal=_np.array([0, -_np.cos(tilt), -_np.sin(tilt)]), distance=1.3,
+        camera_height_m=1.3, size=(width, height), floor_v=floor_edge)
+    refined, _direction = _fg._room_edges(geometry, photo)
+    assert _np.median(refined.floor_v) < 370  # still the far floor edge, not the mat

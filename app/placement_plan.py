@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from .room_dimensions import _planes
+from .room_dimensions import _planes, trusted_dimension
 
 
 @dataclass
@@ -637,7 +637,7 @@ class _Planner:
             walls.sort(key=lambda w: abs((self.sofa.centre - w.origin) @ w.inward))
         if role == "divider":
             sizes = self.geometry.room_dimensions
-            if not all(((sizes.get(a) or {}).get("value_m") or 0) >= 6 for a in ("width", "length")):
+            if not all((trusted_dimension(sizes, a) or 0) >= 6 for a in ("width", "length")):
                 return None
             for wall in self._choices(spec, walls):
                 centre = self._centre_of(wall)
@@ -791,7 +791,7 @@ def _sectional_positions(item, spec, geometry):
                                             _return_wall=_wall_side(side))
 
     dims = getattr(geometry, "room_dimensions", {}) or {}
-    if all(((dims.get(axis) or {}).get("value_m") or 0) >= 6
+    if all((trusted_dimension(dims, axis) or 0) >= 6
            for axis in ("width", "length")):
         for wall in geometry.walls:
             if spec.get("wall_id") not in (None, wall.id):

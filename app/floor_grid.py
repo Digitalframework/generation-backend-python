@@ -33,6 +33,9 @@ CELL_M = 0.80
 MAX_CELLS_PER_AXIS = 40  # a 32 m room; beyond that the floor fit is wrong anyway
 NEAR_CLIP_M = 0.15  # cells are cut off this close in front of the camera
 SNAP_M = 0.35  # a wall this close to the floor's edge becomes the grid's edge
+# How far (share of photo height) a baseboard line may sit below the floor edge
+# VGGT sees. More than this and floor continues past the line: not a wall.
+BASEBOARD_BELOW_FLOOR = 0.03
 # What counts as furniture standing on the floor, to cut out of the board.
 # A wide-angle photo bends the reconstructed floor up by 10 cm and more toward
 # the edges and the back, so "above the plane" alone cuts holes into bare
@@ -131,8 +134,13 @@ def _room_edges(geometry, photo, *, recover_wall=False):
         offset = y1 - slope * x1
         xs = np.linspace(x1, x2, 11).astype(int).clip(0, width - 1)
         ys = slope * xs + offset
-        error = np.nanmedian(np.abs(geometry.floor_v[xs] - ys))
-        if error < .16 * height and y1 > geometry.horizon_y(x1) and y2 > geometry.horizon_y(x2):
+        # Signed: positive = the line is lower in the photo (closer) than where
+        # VGGT sees the floor end. A baseboard can sit above that edge (the
+        # wall's foot hidden behind furniture) but never below it: floor seen
+        # beyond a line means the line is a mat, a step or a sofa edge.
+        below = np.nanmedian(ys - geometry.floor_v[xs])
+        if (-.16 * height < below < BASEBOARD_BELOW_FLOOR * height
+                and y1 > geometry.horizon_y(x1) and y2 > geometry.horizon_y(x2)):
             segments.append((x1, x2, slope, offset))
 
     runs = []
@@ -150,6 +158,8 @@ def _room_edges(geometry, photo, *, recover_wall=False):
             continue
         bottom = offset + max(offsets)
         y = slope * xs + bottom
+        if np.nanmedian(y - geometry.floor_v[xs]) > BASEBOARD_BELOW_FLOOR * height:
+            continue  # joined run ended up in front of the visible floor
         error = np.nanmedian(np.abs(y - geometry.floor_v[xs])) / height
         if (y[0] <= geometry.horizon_y(xs[0]) + 1
                 or y[-1] <= geometry.horizon_y(xs[-1]) + 1):

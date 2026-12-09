@@ -66,6 +66,13 @@ def _planes(points, tolerance=0.04):
     return planes
 
 
+# A wall hidden lower down counts if it is seen within this of the ceiling.
+TOP_BAND_M = 0.5
+# "Nothing beyond the walls" is judged in this strip below the ceiling: window
+# and door heads (~2.0-2.2 m) sit below it, so the view through them does not.
+BEYOND_BAND_M = 0.25
+
+
 def estimate_room_dimensions(point_maps, confidence, floor_normal, floor_distance,
                              camera_height_m, min_confidence=1.5):
     """Use aligned point maps in the first camera's coordinates.
@@ -127,6 +134,14 @@ def estimate_room_dimensions(point_maps, confidence, floor_normal, floor_distanc
     heights = points @ up + camera_height_m
     planes = _planes(points)
     ceiling_candidates, walls = [], []
+    # Why the strict fit gave up, for the log: counts per rejection reason.
+    why = {"planes": len(planes), "walls": 0, "wall_rejected": {}, "pair_rejected": {},
+           "ceiling_line_pair_rejected": {}, "outside_fraction": []}
+
+    def reject(kind, reason):
+        why[kind][reason] = why[kind].get(reason, 0) + 1
+
+    vertical_planes = []
     for plane in planes:
         normal, support = plane["normal"], plane["points"]
         vertical_alignment = abs(float(normal @ up))
@@ -139,44 +154,125 @@ def estimate_room_dimensions(point_maps, confidence, floor_normal, floor_distanc
                     and np.mean(heights > h + .15) < .02):
                 ceiling_candidates.append((h, plane))
         elif vertical_alignment < np.sin(np.deg2rad(8)):
-            low, high = np.quantile(support_heights, [.05, .95])
-            horizontal = normal - (normal @ up) * up
-            horizontal /= np.linalg.norm(horizontal)
-            tangent = np.cross(up, horizontal)
-            span = float(np.ptp(np.quantile(support @ tangent, [.05, .95])))
-            # Exclude floating panels and small furniture faces.
-            if high - low >= 1.2 and low < .45 and span >= 1.0:
-                walls.append(plane)
+            vertical_planes.append(plane)
+    ceiling_h = None
     if ceiling_candidates:
-        h, ceiling = max(ceiling_candidates, key=lambda item: item[0])
-        result["height"] = _estimate(h, [ceiling])
+        ceiling_h, ceiling = max(ceiling_candidates, key=lambda item: item[0])
+        result["height"] = _estimate(ceiling_h, [ceiling])
 
-    pairs = []
-    for i, first in enumerate(walls):
-        for second in walls[i + 1:]:
-            if abs(first["normal"] @ second["normal"]) < np.cos(np.deg2rad(8)):
-                continue
-            axis = first["normal"] - (first["normal"] @ up) * up
-            axis /= np.linalg.norm(axis)
-            offsets = sorted(float(np.median(p["points"] @ axis))
-                             for p in (first, second))
-            lo, hi = offsets
-            separation = hi - lo
-            projections = points @ axis
-            # Both observed walls must bracket the first camera and enclose
-            # almost all reconstructed points. A partial cloud is not a wall.
-            if (lo >= -.1 or hi <= .1 or separation < 1.2
-                    or np.mean((projections < lo - .15) | (projections > hi + .15)) > .03):
-                continue
-            pairs.append((axis, separation, first, second))
-    # Require distinct perpendicular pairs for the two horizontal dimensions.
-    chosen = []
-    for pair in sorted(pairs, key=lambda p: p[2]["count"] + p[3]["count"], reverse=True):
-        if all(abs(pair[0] @ other[0]) < np.sin(np.deg2rad(10)) for other in chosen):
-            chosen.append(pair)
-        if len(chosen) == 2:
-            break
-    for axis, separation, first, second in chosen:
-        key = "width" if abs(axis @ right) >= abs(axis @ forward) else "length"
-        result[key] = _estimate(separation, [first, second])
+    # Describe every vertical plane once: how high it reaches, how wide it is.
+    for plane in vertical_planes:
+        normal, support = plane["normal"], plane["points"]
+        support_heights = support @ up + camera_height_m
+        low, high = np.quantile(support_heights, [.05, .95])
+        horizontal = normal - (normal @ up) * up
+        horizontal /= np.linalg.norm(horizontal)
+        tangent = np.cross(up, horizontal)
+        plane["low"], plane["high"] = float(low), float(high)
+        plane["span"] = float(np.ptp(np.quantile(support @ tangent, [.05, .95])))
+
+    def wall_pairs(walls, beyond, kind):
+        pairs = []
+        for i, first in enumerate(walls):
+            for second in walls[i + 1:]:
+                if abs(first["normal"] @ second["normal"]) < np.cos(np.deg2rad(8)):
+                    continue
+                axis = first["normal"] - (first["normal"] @ up) * up
+                axis /= np.linalg.norm(axis)
+                lo, hi = sorted(float(np.median(p["points"] @ axis)) for p in (first, second))
+                separation = hi - lo
+                projections = beyond @ axis
+                # Both observed walls must bracket the first camera and enclose
+                # almost all reconstructed points. A partial cloud is not a wall.
+                outside = float(np.mean((projections < lo - .15) | (projections > hi + .15)))
+                if lo >= -.1 or hi <= .1:
+                    reject(kind, "camera_not_between")
+                    continue
+                if separation < 1.2:
+                    reject(kind, "too_close")
+                    continue
+                if outside > .03:
+                    # Garden through a window, hallway through a door, or views
+                    # that do not agree where the wall is.
+                    reject(kind, "points_outside")
+                    why["outside_fraction"].append(round(outside, 3))
+                    continue
+                pairs.append((axis, separation, first, second))
+        return pairs
+
+    def measure(pairs, source=None):
+        """Fill width/length still missing from distinct perpendicular pairs."""
+        chosen = []
+        for pair in sorted(pairs, key=lambda p: p[2]["count"] + p[3]["count"], reverse=True):
+            if all(abs(pair[0] @ other[0]) < np.sin(np.deg2rad(10)) for other in chosen):
+                chosen.append(pair)
+            if len(chosen) == 2:
+                break
+        for axis, separation, first, second in chosen:
+            key = "width" if abs(axis @ right) >= abs(axis @ forward) else "length"
+            if result[key].get("value_m") is None:
+                result[key] = _estimate(separation, [first, second])
+                if source:
+                    result[key]["source"] = source
+
+    # 1. Strict: walls seen down to the floor, nothing beyond them anywhere.
+    for plane in vertical_planes:
+        if plane["span"] >= 1.0 and plane["high"] - plane["low"] >= 1.2 and plane["low"] < .45:
+            walls.append(plane)
+        elif plane["span"] < 1.0:
+            reject("wall_rejected", "too_narrow")
+        elif plane["low"] >= .45:
+            reject("wall_rejected", "bottom_hidden")  # furniture in front of it
+        else:
+            reject("wall_rejected", "too_short")
+    pairs = wall_pairs(walls, points, "pair_rejected")
+    measure(pairs)
+    why["walls"], why["wall_pairs"] = len(walls), len(pairs)
+    why["ceiling"] = bool(ceiling_candidates)
+
+    # 2. Fallback - ceiling lines: furniture hides the lower walls, but the strip
+    # below the ceiling is clear, and a plane is infinite, so that strip fixes
+    # the whole wall. "Nothing beyond" is judged only just below the ceiling,
+    # above window and door heads, so the view through them does not count.
+    missing = [k for k in ("width", "length") if result[k].get("value_m") is None]
+    if missing and ceiling_h is not None:
+        band = points[(heights > ceiling_h - BEYOND_BAND_M) & (heights < ceiling_h - .03)]
+        top_walls = [w for w in vertical_planes
+                     if w["span"] >= 1.0 and w["high"] > ceiling_h - TOP_BAND_M
+                     and w["high"] - w["low"] >= .6]
+        if len(band) >= 300 and len(top_walls) >= 2:
+            top_pairs = wall_pairs(top_walls, band, "ceiling_line_pair_rejected")
+            measure(top_pairs, source="ceiling_line")
+            why["ceiling_line"] = {"walls": len(top_walls), "pairs": len(top_pairs),
+                                   "filled": [k for k in missing
+                                              if result[k].get("value_m") is not None]}
+        else:
+            why["ceiling_line"] = {"walls": len(top_walls), "band_points": int(len(band)),
+                                   "filled": []}
+    result["diagnostics"] = why
     return result
+
+
+# A ceiling outside this is a reconstruction error, not a room.
+PLAUSIBLE_ROOM_HEIGHT_M = (2.1, 3.5)
+
+
+def trusted_dimension(dimensions, axis):
+    """Metres for `axis` if it may steer the layout or the prompt, else None.
+
+    Wall-to-wall plane fits count. The point-cloud fallback's width and length
+    do not: they measure everything VGGT saw, including the garden through a
+    window or the hallway through an open door, and came out ~2x too big on a
+    cluttered 4.2 x 4.5 m living room. Its height is kept when plausible.
+    """
+    entry = (dimensions or {}).get(axis) or {}
+    value = entry.get("value_m")
+    if entry.get("status") != "estimated" or value is None:
+        return None
+    if axis in ("width", "length") and entry.get("source") == "pointcloud_fallback":
+        return None
+    if axis == "height":
+        low, high = PLAUSIBLE_ROOM_HEIGHT_M
+        if not low <= value <= high:
+            return None
+    return float(value)
