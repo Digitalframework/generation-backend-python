@@ -17,11 +17,24 @@ services:
       AUTH_BASE_URL: "http://host.docker.internal:8080"
       JWT_ISSUER: "http://localhost:8080"
       IMAGE_BASE_URL: "http://host.docker.internal:8081"
+      IMAGE_GENERATION_PROVIDER: "${IMAGE_GENERATION_PROVIDER:-openai}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_IMAGE_MODEL: "${OPENAI_IMAGE_MODEL:-gpt-image-2.6-sunburst}"
+      OPENAI_IMAGE_TIMEOUT: "${OPENAI_IMAGE_TIMEOUT:-240}"
       FLUX_API_KEY: "${FLUX_API_KEY:-}"
+      # Jobs run in a thread pool in this container; records and images go to
+      # the volume below. Set TASKS_MODE=cloud (plus the GCP_* settings in
+      # .env.example) to use Cloud Tasks, Firestore and Cloud Storage instead.
+      TASKS_MODE: "${TASKS_MODE:-local}"
+      LOCAL_STORAGE_DIR: /app/var/jobs
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       # The repo ships assets/ empty. Drop a room.png in there and it appears
       # at the path config.ROOM_IMAGE_PATH points to.
       - ./assets:/app/assets:ro
+      - jobs:/app/var/jobs
     restart: unless-stopped
+
+volumes:
+  jobs:

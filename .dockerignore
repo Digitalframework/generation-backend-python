@@ -19,3 +19,6 @@ Dockerfile
 .dockerignore
 docker-compose.yml
 README.md
+
+# Job records and images from TASKS_MODE=local.
+var/

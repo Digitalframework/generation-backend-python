@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 .env
 .pytest_cache/
+
+# Job records and images from TASKS_MODE=local.
+var/
