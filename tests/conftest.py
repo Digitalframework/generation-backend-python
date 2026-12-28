@@ -71,9 +71,11 @@ def mint(keypair):
 
 
 @pytest.fixture
-def app():
+def app(monkeypatch):
     application = create_app(TestConfig())
     application.config.update(TESTING=True)
+    monkeypatch.setattr(application.extensions["images"], "save_generated",
+                        lambda token, job_id, png: str(uuid.UUID(job_id)))
     return application
 
 

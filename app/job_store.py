@@ -6,13 +6,13 @@ A job is a plain dict so it can go to Firestore or to JSON unchanged:
     params    everything the worker needs to rebuild the request
     inputs    storage keys of the uploaded rooms and references
     resultKey storage key of the generated image, once there is one
-    result    tokensSpent, balance, referencesUsed, catalogueImages
+    result    generatedImageId, tokensSpent, balance, referencesUsed, catalogueImages
     error     {code, message} when status is "failed"
     attempts  how many times a worker picked it up
 
 status moves queued -> running -> (charging ->) done | failed. "charging"
 means the image exists but the token debit has not gone through yet; a retry
-that finds a job there skips straight to the debit instead of paying FLUX twice.
+that finds a job there resumes the database save or debit without paying FLUX twice.
 """
 
 import json

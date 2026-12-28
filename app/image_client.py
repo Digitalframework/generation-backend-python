@@ -1,4 +1,4 @@
-"""HTTP client for generation-backend's furniture catalogue.
+"""HTTP client for generation-backend's furniture catalogue and generated images.
 
 `/api/images/**` lives in generation-backend (:8081), not in this Flask app and
 not in AuthAndSecurity — see ImageController. Two routes are used here, both
@@ -20,6 +20,7 @@ sofa in it when two were asked for.
 
 import io
 import logging
+import uuid
 
 import requests
 from PIL import Image, UnidentifiedImageError
@@ -45,6 +46,26 @@ class ImageServiceClient:
         adapter = HTTPAdapter(max_retries=retry, pool_maxsize=20)
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
+
+    def save_generated(self, token, job_id, png):
+        image_id = str(uuid.UUID(job_id))
+        url = f"{self.config.IMAGE_BASE_URL}/api/generated-images"
+        try:
+            response = self.session.post(
+                url, headers={"Authorization": f"Bearer {token}"},
+                data={"jobId": image_id}, files={"file": ("result.png", png, "image/png")},
+                timeout=self.config.IMAGE_HTTP_TIMEOUT, allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise UpstreamError("Could not save the generated image") from exc
+        self._check(response, url)
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise UpstreamError("Invalid generated image response") from exc
+        if response.status_code not in (200, 201) or not isinstance(body, dict) or body.get("id") != image_id:
+            raise UpstreamError("The image service did not confirm the generated image")
+        return image_id
 
     def get_batch(self, token, ids):
         """Metadata for `ids`, in the order asked for.

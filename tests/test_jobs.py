@@ -2,10 +2,12 @@
 
 import io
 import json
+import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import responses
 from PIL import Image
 
 from app import generate_routes as routes
@@ -13,6 +15,8 @@ from app import job_runner
 from app.composite import CompositeResult
 from app.errors import UpstreamError
 from app.image_generation import ContentModerated
+from app.image_client import ImageServiceClient
+from config import TestConfig
 from app.job_store import CHARGING, DONE, FAILED, QUEUED
 
 
@@ -61,6 +65,7 @@ def test_generate_answers_202_and_the_job_reports_the_image(client, pipeline):
     status = client.get(f"/api/jobs/{job_id}", headers={"Authorization": "Bearer t"})
     assert status.status_code == 200
     assert status.json["status"] == DONE
+    assert status.json["generatedImageId"] == str(uuid.UUID(job_id))
     assert status.json["tokensSpent"] == response.json["cost"]
     assert status.json["balance"] == 93
     # Internals never leave the server.
@@ -102,6 +107,35 @@ def test_upstream_trouble_asks_for_a_retry_until_the_last_attempt(app, client, p
         assert job_runner.run_job(job_id, "t", attempt=3, max_attempts=3) is True
     assert jobs.get(job_id)["status"] == FAILED
     pipeline.account.spend.assert_not_called()
+
+
+@responses.activate
+@pytest.mark.parametrize("status", [201, 200])
+def test_generated_image_upload(status):
+    job = uuid.uuid4()
+    png = photo().getvalue()
+    responses.post(f"{TestConfig.IMAGE_BASE_URL}/api/generated-images",
+                   json={"id": str(job)}, status=status)
+    assert ImageServiceClient(TestConfig()).save_generated("t", job.hex, png) == str(job)
+    request = responses.calls[0].request
+    assert request.headers["Authorization"] == "Bearer t"
+    assert b'name="jobId"' in request.body and str(job).encode() in request.body
+    assert b'name="file"' in request.body and png in request.body
+
+
+def test_save_failure_retries_same_png_before_charging(app, client, pipeline, monkeypatch):
+    monkeypatch.setattr(app.extensions["dispatcher"], "dispatch", lambda *args: None)
+    job_id = submit(client).json["jobId"]
+    save = Mock(side_effect=[UpstreamError("offline"), str(uuid.UUID(job_id))])
+    monkeypatch.setattr(app.extensions["images"], "save_generated", save)
+    with app.app_context():
+        assert not job_runner.run_job(job_id, "t", attempt=1, max_attempts=2)
+        pipeline.account.spend.assert_not_called()
+        assert job_runner.run_job(job_id, "t", attempt=2, max_attempts=2)
+    assert save.call_args_list[0] == save.call_args_list[1]
+    assert save.call_args.args[:2] == ("t", job_id)
+    pipeline.flux.generate.assert_called_once()
+    pipeline.account.spend.assert_called_once()
 
 
 def test_a_retry_after_a_failed_debit_does_not_pay_flux_twice(app, client, pipeline,

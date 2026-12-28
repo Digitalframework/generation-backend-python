@@ -62,7 +62,8 @@ def _run_job(job_id, token, attempt, max_attempts):
 
             key = f"{job_id}/result.png"
             with stage(log, "store result", key=key):
-                storage.put(key, png_bytes(outcome["image"]), "image/png")
+                png = png_bytes(outcome["image"])
+                storage.put(key, png, "image/png")
                 if outcome.get("composite") is not None:
                     # What FLUX was given as image 1, for comparing with the result.
                     storage.put(f"{job_id}/composite.png", png_bytes(outcome["composite"]),
@@ -75,7 +76,16 @@ def _run_job(job_id, token, attempt, max_attempts):
             })
 
         else:
-            log.info("job %s resumes at the token debit; image already stored", job_id)
+            log.info("job %s resumes with the stored result", job_id)
+
+        if not job["result"].get("generatedImageId"):
+            if charging:
+                png = storage.get(job["resultKey"])
+                if png is None:
+                    raise AppError("Stored result is missing", status=410, code="job_result_missing")
+            with stage(log, "save generated image"):
+                image_id = current_app.extensions["images"].save_generated(token, job_id, png)
+            job = jobs.update(job_id, result={**job["result"], "generatedImageId": image_id})
 
         cost = params["cost"]
         # Only now: a moderated, failed or timed-out generation costs nothing.
