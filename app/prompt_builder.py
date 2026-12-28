@@ -73,21 +73,9 @@ REDESIGN_CLEANUP = (
 
 ROOM_CLEANUP = (
     "# ROOM CLEANUP\n"
-    "Clean and declutter the original room before placing the catalogue products.\n"
-    "Remove all small, loose, nonessential objects, including miscellaneous belongings, "
-    "scattered items, papers, packaging, bags, clothing, and visible cable clutter. Clear "
-    "clutter from floors, tables, desks, sofas, chairs, shelves, and other surfaces.\n"
-    "Preserve all existing large furniture, functional equipment, appliances, permanent "
-    "fixtures, and architectural elements unless explicitly marked for replacement or "
-    "removal. Do not move, resize, replace, or redesign anything that is meant to remain.\n"
-    "Keep essential functional objects and equipment intact. Remove only loose clutter, "
-    "not the furniture or equipment supporting it.\n"
-    "Naturally reconstruct any surfaces exposed by removed objects, matching the original "
-    "materials, textures, colours, grain direction, lighting, and shadows.\n"
-    "The cleanup must not alter the specified catalogue furniture placements, dimensions, "
-    "orientations, or fixed positions.\n"
-    "The finished room should look professionally cleaned, tidy, and clutter-free while "
-    "remaining exactly the same room."
+    "Remove small loose clutter - bags, papers, packaging, cables, clothing and scattered "
+    "items - from the floor and all surfaces. Keep all other furniture, equipment and "
+    "fixtures exactly as they are. Rebuild uncovered surfaces to match their surroundings."
 )
 
 # Standing directives sent with every request: what only the model decides -
@@ -98,6 +86,8 @@ DIRECTIVES = """Keep the room exactly as photographed: the same walls, floor, ce
 Light every new piece with the room's own daylight, matching the direction, softness, colour temperature and exposure of the shadows already in the room; the side of each piece facing the window is the brighter one. Floor-standing pieces rest on the floor with soft contact shadows, wall-mounted pieces sit on their wall at the planned height, and every edge blends cleanly into the room.
 
 Each product matches its reference image exactly in shape, configuration, colour, material, finish and proportions, at its stated size.
+
+The listed catalogue products are the only things added to the room. Each stands bare, exactly as in its product image, with its surfaces clear and the floor around it open. The walls, floor, windows and every surface show only what image 1 already shows, so the room keeps its plain, uncluttered look: pictures, plants, flowers, vases, candles, books, cushions, throws, rugs and lamps appear only where image 1 already has them.
 
 The result is one natural, photorealistic interior photograph of this room."""
 
@@ -677,16 +667,24 @@ class Reference:
         return any(v for v in (self.width_cm, self.height_cm, self.depth_cm))
 
 
-def intro_block(references, uploads=0):
-    """The task, and one line per product. Goes first: FLUX weighs it most."""
+def intro_block(references, uploads=0, layout=True):
+    """The task, and one line per product. Goes first.
+
+    `layout=False` when the prompt has no # LAYOUT section ("Einzelne Möbel
+    austauschen": every piece has a fixed position), so the task points at the
+    positions marked in image 1 instead of a layout that is not there.
+    """
+    where = ("at the positions described in the layout" if layout
+             else "at the positions marked in image 1")
+    guide = "the layout" if layout else "the marked positions"
     lines = [
         "# TASK",
         "Image 1 shows the room with a temporary floor grid. Furnish it with the "
-        "following products at the positions described in the layout:",
+        f"following products {where}:",
     ]
     lines += [ref.product_line() for ref in references]
     lines.append(
-        "Use the layout for placement and orientation. The product "
+        f"Use {guide} for placement and orientation. The product "
         "images give shape, configuration, colour, materials and details. Each product "
         "keeps its stated dimensions. The outlined floor footprints in image 1 are labelled by product. Place every listed product once, covering its outline at floor level. Remove the outlines and their names in the finished photograph. The coloured 80 cm checkerboard in image 1 is a "
         "temporary placement guide. In the finished photograph remove every coloured tile, "
@@ -919,10 +917,19 @@ def build_prompt(
         sections.append("# LOOK\n" + DIRECTIVES)
 
     user_prompt = (user_prompt or "").strip()
+    # NOTE (for later): empty only in "Einzelne Möbel austauschen" today - other
+    # modes must send a `prompt` (generate_routes.py, "`prompt` is required").
+    # Kept because:
+    #  - users may later type their own prompt (style, wishes); this is where it
+    #    lands, as # STYLE REQUEST;
+    #  - "Einzelne Möbel austauschen" sends an empty prompt (its old text only
+    #    repeated # ROOM CLEANUP / # FIXED POSITIONS); this check then drops the
+    #    section. generate() allows that for design_mode "furniture" only.
     if user_prompt:
         sections.append(
-            "# STYLE REQUEST\n" + user_prompt + "\nThis sets mood and styling; the room, "
-            "the camera, the layout above and the products stay as described."
+            "# STYLE REQUEST\n" + user_prompt + "\nThis sets the mood through light and "
+            "atmosphere only; the room, the camera, the layout above and the products stay as "
+            "described, and the catalogue products remain the only additions."
         )
 
     room = room_block(geometry, scene_name)

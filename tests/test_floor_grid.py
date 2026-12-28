@@ -110,14 +110,27 @@ def test_furniture_standing_on_the_floor_cuts_the_board():
 
 
 def test_bent_floor_and_noise_leave_no_holes():
-    """Wide-angle bending (12-25 cm, no seat-high peak) and small specks stay floor."""
+    """Wide-angle bending (rising gradually to 18-25 cm towards the photo's edges,
+    no seat-high peak) and small specks stay floor. An abrupt 20 cm step is
+    something standing on the floor (a step board) and is cut, see below."""
     geometry, *_ = synthetic_room()
     clean = np.asarray(render_grid(geometry)[0].split()[-1]) > 0
-    geometry.height_map_m = height_map(((100, 150, 0, 60), .18),    # bent far-left floor
-                                       ((150, 192, 200, 256), .25),  # bent near-right floor
-                                       ((170, 173, 120, 123), .9))   # a 3 x 3 speck
+    heights = height_map(((170, 173, 120, 123), .9))                 # a 3 x 3 speck
+    cols = heights.shape[1]
+    ramp = np.clip((np.arange(cols) - cols * .55) / (cols * .45), 0, 1)  # right edge
+    heights += .25 * ramp[None, :]                                    # bends up gradually
+    left = np.clip((cols * .25 - np.arange(cols)) / (cols * .25), 0, 1)
+    heights += .18 * left[None, :]                                    # and on the left
+    geometry.height_map_m = heights
     bent = np.asarray(render_grid(geometry)[0].split()[-1]) > 0
     assert np.array_equal(clean, bent)
+
+
+def test_abrupt_step_on_the_floor_is_cut():
+    geometry, *_ = synthetic_room()
+    geometry.height_map_m = height_map(((150, 192, 100, 160), .2))   # step board, 20 cm
+    alpha = np.asarray(render_grid(geometry)[0].split()[-1])
+    assert alpha[620:760, 420:620].max() == 0
 
 
 def test_uncertain_floor_is_not_cut():
@@ -258,3 +271,20 @@ def test_mat_edge_in_front_of_the_floor_is_not_a_baseboard():
         camera_height_m=1.3, size=(width, height), floor_v=floor_edge)
     refined, _direction = _fg._room_edges(geometry, photo)
     assert _np.median(refined.floor_v) < 370  # still the far floor edge, not the mat
+
+
+
+def test_no_board_on_a_monitor_standing_on_a_desk():
+    """The desk-photo bug: VGGT is unsure about a black screen; read as height 0
+    it got the board. Now it counts as part of the desk, and the desk gets none."""
+    geometry, *_ = synthetic_room()
+    rows, cols = SIZE[1] // 4, SIZE[0] // 4
+    heights = np.zeros((rows, cols))
+    r0, r1, c0, c1 = rows // 2, rows - 2, 2, cols // 3
+    heights[r0:r1, c0:c1] = .75                                    # desk in front
+    heights[r0 + 3:r1 - 6, c0 + 3:c1 - 4] = np.nan                 # monitor: unsure
+    geometry.height_map_m = heights
+    board = np.asarray(render_grid(geometry)[0].split()[-1])
+    sy, sx = SIZE[1] / rows, SIZE[0] / cols
+    inner = board[int((r0 + 4) * sy):int((r1 - 7) * sy), int((c0 + 4) * sx):int((c1 - 5) * sx)]
+    assert inner.max() == 0

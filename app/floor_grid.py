@@ -41,6 +41,12 @@ BASEBOARD_BELOW_FLOOR = 0.03
 # the edges and the back, so "above the plane" alone cuts holes into bare
 # floor. An object must be a solid blob that rises to OBJECT_PEAK_M somewhere.
 OBJECT_MIN_M = 0.15  # pixels at least this high can belong to an object
+# The floor layer (`_floor_layer`): grown from pixels this close to the floor,
+FLOOR_SEED_M = 0.05
+# across neighbours whose height differs by less than this (a desk edge does not),
+FLOOR_STEP_M = 0.05
+# and closing enclosed gaps up to this share of the photo (glare, specks).
+FLOOR_GAP_MAX_AREA = 0.01
 OBJECT_PEAK_M = 0.30  # ... and the blob must reach this height (seat height)
 OBJECT_MIN_AREA = 0.004  # ... and cover this share of the photo
 
@@ -411,19 +417,79 @@ def objects_mask(geometry):
 
 
 def floor_mask(geometry):
-    """L-mode mask of the floor the board may cover.
+    """L-mode mask of the floor the board may cover: the floor layer only.
 
-    Everything below the floor/wall line, minus furniture standing on the
-    floor (`objects_mask`). Floor VGGT is unsure about, or sees slightly
-    bent, stays covered: cutting it left holes that made the board look sunk
-    into the floor.
+    The board goes only on floor the photo shows. Anything in front of the
+    floor - a desk, a monitor, chairs, a sofa, a step board - gets none, and
+    where the floor is hidden nothing is painted. See `_floor_layer`.
     """
     width, height = geometry.size
     rows = np.arange(height)[:, None]
     junction = np.nan_to_num(np.asarray(geometry.floor_v, dtype=float), nan=height)[None, :]
-    mask = (rows >= junction - 1) & ~objects_mask(geometry)
+    below_wall = rows >= junction - 1
+    heights = getattr(geometry, "height_map_m", None)
+    layer = None if heights is None else _floor_layer(np.asarray(heights, dtype=float))
+    if layer is None:
+        # No usable height map: the floor/wall line is all there is to go on.
+        mask = below_wall & ~objects_mask(geometry)
+    else:
+        import cv2
+
+        layer = cv2.resize(layer.astype(np.uint8), (width, height),
+                           interpolation=cv2.INTER_NEAREST) > 0
+        mask = below_wall & layer
     image = Image.fromarray(mask.astype(np.uint8) * 255)
     return image.filter(ImageFilter.GaussianBlur(1.5))
+
+
+def _floor_layer(heights):
+    """Bool mask (height-map resolution) of the floor layer, or None if unknown.
+
+    Grown from pixels at floor height across neighbours whose height changes
+    smoothly. Wide-angle bending raises VGGT's floor gradually, so all of it is
+    reached; a desk, a sofa seat or a step board starts with a jump in height
+    (or with depth VGGT is unsure of, like a black screen) and is never
+    entered. Small gaps the floor encloses on every side - glare, a speck -
+    are filled, so the board does not look sunk into the floor.
+    """
+    import cv2
+
+    known = np.isfinite(heights)
+    seeds = known & (np.abs(heights) < FLOOR_SEED_M)
+    if seeds.mean() < .01:
+        return None  # VGGT is unsure about nearly everything: keep the old rule
+    filled = np.where(known, heights, 0.)
+    smooth = known.copy()
+    for axis in (0, 1):
+        jump = np.abs(np.diff(filled, axis=axis)) > FLOOR_STEP_M
+        if axis == 0:
+            smooth[1:] &= ~jump
+            smooth[:-1] &= ~jump
+        else:
+            smooth[:, 1:] &= ~jump
+            smooth[:, :-1] &= ~jump
+    count, labels = cv2.connectedComponents(smooth.astype(np.uint8), connectivity=4)
+    seeded = np.unique(labels[seeds & smooth])
+    layer = np.isin(labels, seeded[seeded > 0])
+
+    # Close the one-pixel seams that the jump test leaves inside the floor, then
+    # fill gaps the floor surrounds that hold nothing standing.
+    layer = cv2.morphologyEx(layer.astype(np.uint8), cv2.MORPH_CLOSE,
+                             np.ones((3, 3), np.uint8)) > 0
+    gaps = (~layer).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(gaps, connectivity=4)
+    rows, cols = heights.shape
+    for index in range(1, count):
+        x, y, w, h, area = stats[index]
+        if x == 0 or y == 0 or x + w == cols or y + h == rows:
+            continue  # reaches the photo's edge: not enclosed by floor
+        if area > FLOOR_GAP_MAX_AREA * heights.size:
+            continue
+        blob = labels == index
+        if np.mean(np.nan_to_num(heights[blob], nan=0.) > OBJECT_PEAK_M) > .5:
+            continue  # mostly something seat-high: keep it out
+        layer[blob] = True
+    return layer
 
 
 def mark_footprint(canvas, geometry, item):

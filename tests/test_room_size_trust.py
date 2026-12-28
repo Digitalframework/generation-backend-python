@@ -112,3 +112,11 @@ def test_strict_fit_is_unchanged_and_wins_when_it_works():
     assert dims["width"]["value_m"] == pytest.approx(4.2, abs=0.1)
     assert "source" not in dims["width"] and "ceiling_line" not in dims["diagnostics"]
 
+
+
+def test_prompt_forbids_extra_decoration():
+    from app.prompt_builder import build_prompt
+
+    text = build_prompt("Redesign this living room in a modern style.", [])
+    assert "only things added to the room" in text
+    assert "atmosphere only" in text and "only additions" in text

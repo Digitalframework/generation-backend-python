@@ -81,7 +81,7 @@ from .errors import AppError, InsufficientTokens
 from .flux import MAX_REFERENCES
 from .job_store import QUEUED, public_view
 from .logctx import job_context, stage
-from .prompt_builder import (EMPTY_ROOM_PROMPT, REDESIGN_CLEANUP, REDESIGN_EMPTIED, ROOM_CLEANUP, build_prompt, catalogue_layout_spec, intro_block, reference_from_catalogue,
+from .prompt_builder import (EMPTY_ROOM_PROMPT, REDESIGN_CLEANUP, REDESIGN_EMPTIED, ROOM_CLEANUP, build_prompt, catalogue_layout_spec, intro_block, layout_block, reference_from_catalogue,
                              resolve_type)
 from .storage import png_bytes
 
@@ -870,7 +870,11 @@ def generate():
         if context not in (None, "redesign", "furniture"):
             raise _bad("cleanup_context must be redesign or furniture")
         prompt = ROOM_CLEANUP if context == "furniture" else EMPTY_ROOM_PROMPT
-    elif not prompt:
+    elif not prompt and design_mode != "furniture":
+        # "Einzelne Möbel austauschen" may send no prompt: everything it needs is
+        # in # FIXED POSITIONS / # REPLACED FURNITURE, and build_prompt() then
+        # leaves out # STYLE REQUEST. NOTE (for later): relax this for other modes
+        # too once users type their own prompt and may leave it empty.
         raise _bad("`prompt` is required")
 
     ids = [] if cleanup else _image_ids()
@@ -1013,7 +1017,7 @@ def run_generation(params, scenes, uploads, token):
     # First, so the prompt can call it "image 1" — the room is what the
     # generation is conditioned on.
     clear_room = (params.get("design_mode") == "redesign" and not params.get("room_already_empty")
-                  and getattr(_config(), "CLEAR_ROOM_ERASE", True))
+                  and getattr(_config(), "CLEAR_ROOM_ERASE", False))  # off: the fill smears big pieces
     composited, geometry, scene_names, fetched = _composite(
         ids, specs, scenes, params["scene_names"], params["camera_height_m"], token, edits, True,
         params.get("room_features"), clear_room
@@ -1037,10 +1041,15 @@ def run_generation(params, scenes, uploads, token):
                                  image_index=i + 2)
         for i, (metadata, _content) in enumerate(fetched)
     ]
-    # Order follows how FLUX.2 reads: the start weighs most. Task and product
-    # lines first, then anything special about this request, then the layout,
-    # the standing directives, the user's words and the room size.
-    sections = [intro_block(catalogue_refs, uploads=len(uploads))]
+    # Task and product lines first, then the hand-picked positions (they
+    # override everything else), then anything special about this request,
+    # then the layout, the standing directives, the user's words, the room size.
+    has_layout = bool(layout_block(composited.placement_plan, catalogue_refs))
+    sections = [intro_block(catalogue_refs, uploads=len(uploads), layout=has_layout)]
+
+    fixed = _fixed_positions_prompt(composited.placement_plan, geometry, fetched, ids)
+    if fixed:
+        sections.append(fixed.strip())
 
     if any(edit["remove"] for edit in edits):
         sections.append(
@@ -1056,10 +1065,6 @@ def run_generation(params, scenes, uploads, token):
     if params.get("design_mode") == "redesign":
         sections.append(REDESIGN_EMPTIED if params.get("room_already_empty")
                         else REDESIGN_CLEANUP)
-
-    fixed = _fixed_positions_prompt(composited.placement_plan, geometry, fetched, ids)
-    if fixed:
-        sections.append(fixed.strip())
 
     sections.append(build_prompt(
         params["prompt"],
@@ -1274,7 +1279,7 @@ def _fixed_positions_prompt(plan, geometry, fetched, ids):
         "# FIXED POSITIONS — HIGHEST PRIORITY\n"
         "The user selected these positions by hand. Place each piece at the specified "
         "spot. Each one stays exactly there, even where another spot would look more "
-        "natural. These positions take priority over the layout below.\n"
+        "natural. These positions take priority over any other placement guidance.\n"
         + "\n".join(lines) + "\n\n"
     )
 

@@ -315,3 +315,26 @@ def test_selection_is_drawn_into_the_guide():
     selection = routes._selection({"position": [0.5, 0.75], "remove": [SQUARE]})
     mark_selection(canvas, selection, "armchair")
     assert canvas.getpixel((50, 25)) != (128, 128, 128)  # outline corner
+
+
+def test_furniture_swap_prompt_is_ordered_short_and_layout_free(client, wired, monkeypatch):
+    """Einzelne Möbel austauschen: fixed positions right after the task, no
+    references to a # LAYOUT that is not there, the short cleanup."""
+    monkeypatch.setattr(routes, "_fixed_positions_prompt",
+                        lambda *args: "# FIXED POSITIONS — HIGHEST PRIORITY\n* chair here\n\n")
+    edits = [{"image_id": 7, "position": [0.5, 0.8], "remove": [SQUARE]}]
+    response = generate(client, design_mode="furniture", prompt="", edits=json.dumps(edits))
+    assert response.status_code == 202, response.json
+    prompt = wired.flux.generate.call_args.args[0]
+    assert "at the positions marked in image 1" in prompt
+    assert "layout" not in prompt.split("# FIXED POSITIONS")[0].lower()
+    order = [prompt.index(h) for h in ("# TASK", "# FIXED POSITIONS", "# REPLACED FURNITURE",
+                                       "# ROOM CLEANUP")]
+    assert order == sorted(order)
+    cleanup = prompt.split("# ROOM CLEANUP\n")[1].split("\n\n")[0]
+    assert cleanup.count(".") <= 3
+
+
+def test_empty_prompt_only_allowed_for_furniture_swap(client, wired):
+    assert generate(client, design_mode="redesign", prompt="").status_code == 400
+    assert generate(client, design_mode="furniture", prompt="").status_code == 202
